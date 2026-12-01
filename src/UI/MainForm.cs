@@ -104,7 +104,7 @@ namespace FrameForge.UI
             GC.KeepAlive(forceHandle);
             Ui.S = DpiScale();
 
-            MinimumSize = new Size(Ui.Px(840), Ui.Px(640));
+            MinimumSize = new Size(Ui.Px(1040), Ui.Px(780));
             appIcon = LoadIcon(32);
             Icon = appIcon;
 
@@ -114,7 +114,7 @@ namespace FrameForge.UI
             Rectangle wa = Screen.PrimaryScreen.WorkingArea;
             float maxW = wa.Width / Ui.S - 32;
             float maxH = wa.Height / Ui.S - 32;
-            ClientSize = new Size(Ui.Px(Math.Min(1020f, maxW)), Ui.Px(Math.Min(703f, maxH)));
+            ClientSize = new Size(Ui.Px(Math.Min(1140f, maxW)), Ui.Px(Math.Min(790f, maxH)));
             Location = new Point(wa.Left + Math.Max(0, (wa.Width - Width) / 2),
                 wa.Top + Math.Max(0, (wa.Height - Height) / 2));
 
@@ -736,8 +736,8 @@ namespace FrameForge.UI
             int cw = (int)Math.Round(ClientSize.Width * s / Ui.S);
             int ch = (int)Math.Round(ClientSize.Height * s / Ui.S);
             Ui.S = s;
-            MinimumSize = new Size(Ui.Px(840), Ui.Px(640));
-            ClientSize = new Size(Math.Max(Ui.Px(840), cw), Math.Max(Ui.Px(640), ch));
+            MinimumSize = new Size(Ui.Px(1040), Ui.Px(780));
+            ClientSize = new Size(Math.Max(Ui.Px(1040), cw), Math.Max(Ui.Px(780), ch));
             Defer(RebuildUiCore);
         }
 

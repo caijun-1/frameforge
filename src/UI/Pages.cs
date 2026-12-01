@@ -1240,18 +1240,25 @@ namespace FrameForge.UI
             theme.Items = new string[]
             {
                 I18n.T("ov.theme.cinnabar"), I18n.T("ov.theme.green"),
-                I18n.T("ov.theme.pink"), I18n.T("ov.theme.cyan"), I18n.T("ov.theme.mono")
+                I18n.T("ov.theme.pink"), I18n.T("ov.theme.cyan"), I18n.T("ov.theme.mono"),
+                I18n.T("ov.theme.custom")
             };
             theme.SetSilent(ThemeIndex(host.St.OverlayTheme));
             theme.Changed += delegate
             {
                 string key = ThemeKeys[theme.Selected];
+                // 自定义项交给 Clicked:这样已经在“调色”时再点一次也能重新打开面板。
+                if (key == "custom") return;
                 if (Host.St.OverlayTheme == key) return;
                 Host.St.OverlayTheme = key;
                 if (rtssColor != null) rtssColor.SetSilent(theme.Selected);
                 Host.St.Save();
                 if (Host.Ov != null) Host.Ov.ApplySettings();
                 preview.Invalidate();
+            };
+            theme.Clicked += delegate(int i)
+            {
+                if (i == ThemeKeys.Length - 1) UseCustomColors();
             };
 
             scale = new Slider();
@@ -1404,18 +1411,24 @@ namespace FrameForge.UI
             rtssColor.Items = new string[]
             {
                 I18n.T("ov.theme.cinnabar"), I18n.T("ov.theme.green"),
-                I18n.T("ov.theme.pink"), I18n.T("ov.theme.cyan"), I18n.T("ov.theme.mono")
+                I18n.T("ov.theme.pink"), I18n.T("ov.theme.cyan"), I18n.T("ov.theme.mono"),
+                I18n.T("ov.theme.custom")
             };
             rtssColor.SetSilent(ThemeIndex(host.St.OverlayTheme));
             rtssColor.Changed += delegate
             {
                 string key = ThemeKeys[rtssColor.Selected];
+                if (key == "custom") return;
                 if (Host.St.OverlayTheme == key) return;
                 Host.St.OverlayTheme = key;
                 if (theme != null) theme.SetSilent(rtssColor.Selected);
                 Host.St.Save();
                 if (Host.Ov != null) Host.Ov.ApplySettings();
                 preview.Invalidate();
+            };
+            rtssColor.Clicked += delegate(int i)
+            {
+                if (i == ThemeKeys.Length - 1) UseCustomColors();
             };
 
             rtssLayoutTitle = RowTitle(I18n.T("ov.rtss.layout"));
@@ -1587,6 +1600,38 @@ namespace FrameForge.UI
             for (int i = 0; i < BackdropKeys.Length; i++)
                 if (string.Equals(BackdropKeys[i], s, StringComparison.OrdinalIgnoreCase)) return i;
             return 0;
+        }
+
+        /// <summary>切到“调色”：第一次先用当前预设填色，之后始终保留上次调好的颜色。</summary>
+        private void UseCustomColors()
+        {
+            if (Host.St.OverlayTheme != "custom")
+            {
+                if (!Host.St.OvCustomReady)
+                {
+                    OverlayPalette.SeedCustom(Host.St, OverlayPalette.FromSettings(Host.St));
+                    Host.St.OvCustomReady = true;
+                }
+                Host.St.OverlayTheme = "custom";
+                Host.St.Save();
+                if (Host.Ov != null) Host.Ov.ApplySettings();
+                preview.Invalidate();
+            }
+            if (theme != null) theme.SetSilent(ThemeIndex("custom"));
+            if (rtssColor != null) rtssColor.SetSilent(ThemeIndex("custom"));
+            OpenColorEditor();
+        }
+
+        private void OpenColorEditor()
+        {
+            using (var dlg = new OverlayColorDialog(Host.St))
+            {
+                if (dlg.ShowDialog(Host) != DialogResult.OK) return;
+                Host.St.OverlayTheme = "custom";
+                Host.St.Save();
+                if (Host.Ov != null) Host.Ov.ApplySettings();
+                preview.Invalidate();
+            }
         }
 
         private static int ThemeIndex(string s)
@@ -2100,7 +2145,7 @@ namespace FrameForge.UI
         private readonly TextLabel[] adminItems = new TextLabel[3];
         private readonly TextLabel[] adminMarks = new TextLabel[3];
         private readonly Hairline adminLine;
-        private readonly FlatButton btnFps, btnRtss, btnRtssUninstall, btnAdmin, btnLog, btnWhitelist, btnRestore;
+        private readonly FlatButton btnFps, btnRtss, btnRtssUninstall, btnAdmin, btnLog, btnWhitelist, btnRestore, btnCheckUpdate;
         private readonly TextLabel langTitle, themeTitle, autoTitle, autoSub, trayTitle, traySub;
         private readonly TextLabel boostProfileTitle, boostProfileSub;
         private readonly TextLabel realBoostTitle, realBoostSub;
@@ -2463,10 +2508,18 @@ namespace FrameForge.UI
             btnLog.Text = I18n.T("set.log");
             btnLog.Click += delegate { Host.OpenLogFolder(); };
 
+            // 自动检查默认是关的,这里给一个随时可点的入口,手动检查失败也会弹出原因。
+            btnCheckUpdate = new FlatButton();
+            btnCheckUpdate.Primary = false;
+            btnCheckUpdate.FontPt = 9f;
+            btnCheckUpdate.Text = I18n.T("upd.checknow");
+            btnCheckUpdate.Click += delegate { Host.CheckUpdates(true); };
+
             aboutCard.Controls.Add(aboutName);
             aboutCard.Controls.Add(aboutNotice);
             aboutCard.Controls.Add(aboutEnv);
             aboutCard.Controls.Add(btnLog);
+            aboutCard.Controls.Add(btnCheckUpdate);
 
             Controls.Add(genCard);
             Controls.Add(hotCard);
@@ -2616,7 +2669,7 @@ namespace FrameForge.UI
             btnRtssUninstall.Invalidate();
         }
 
-        /// <summary>启停按钮紧贴卸载按钮左侧;卸载按钮不显示时自己靠右。</summary>
+        /// <summary>状态行与按钮同一行;说明单独一行铺满卡片宽度。</summary>
         private void LayoutRtssButtons()
         {
             if (btnRtss == null) return;
@@ -2624,14 +2677,16 @@ namespace FrameForge.UI
             int right = rtssCard.ClientSize.Width - pad;
             int bw1 = Ui.Px(110), bh1 = Ui.Px(30);
             int bw2 = Ui.Px(72), bh2 = Ui.Px(26), gapB = Ui.Px(8);
+            int rowY = Ui.Px(40);
             int unX = right - bw2;
-            btnRtssUninstall.SetBounds(unX, Ui.Px(70), bw2, bh2);
+            btnRtssUninstall.SetBounds(unX, rowY + Ui.Px(2), bw2, bh2);
             int mainX = btnRtssUninstall.Visible ? unX - gapB - bw1 : right - bw1;
-            btnRtss.SetBounds(mainX, Ui.Px(68), bw1, bh1);
-            // 启停按钮收起来的时候(启动/停止/卸载中),说明文字铺满整行。
+            btnRtss.SetBounds(mainX, rowY, bw1, bh1);
+            // 状态文字只占到按钮左边,长英文不会钻到按钮底下。
             int textRight = btnRtss.Visible ? mainX : right;
-            int subW = textRight - pad - Ui.Px(10);
-            if (subW > 0) rtssSub.SetBounds(pad, Ui.Px(70), subW, Ui.Px(26));
+            int titleW = textRight - pad - Ui.Px(12);
+            if (titleW > 0) rtssTitle.SetBounds(pad, Ui.Px(42), titleW, Ui.Px(22));
+            rtssSub.SetBounds(pad, Ui.Px(74), right - pad, Ui.Px(24));
         }
 
         /// <summary>一个按钮管三件事:没装就装,装了没开就启动,开着就禁用。</summary>
@@ -2916,18 +2971,18 @@ namespace FrameForge.UI
             if (aboutH < Ui.Px(164))
             {
                 aboutH = Ui.Px(164);
-                hotH = Math.Max(Ui.Px(136), Height - genH - aboutH - gap * 2);
-                genH = Math.Max(Ui.Px(326), Height - hotH - aboutH - gap * 2);
+                hotH = Math.Max(Ui.Px(142), Height - genH - aboutH - gap * 2);
+                genH = Math.Max(Ui.Px(322), Height - hotH - aboutH - gap * 2);
             }
 
-            int memH = Ui.Px(160);
+            int memH = Ui.Px(168);
             int fpsH = Ui.Px(150);
-            int rtssH = Ui.Px(104);
+            int rtssH = Ui.Px(112);
             int adminH = Height - memH - fpsH - rtssH - gap * 3;
             if (adminH < Ui.Px(160))
             {
                 adminH = Ui.Px(160);
-                memH = Math.Max(Ui.Px(160), Height - fpsH - rtssH - adminH - gap * 3);
+                memH = Math.Max(Ui.Px(168), Height - fpsH - rtssH - adminH - gap * 3);
             }
 
             genCard.SetBounds(0, 0, colW, genH);
@@ -2940,7 +2995,7 @@ namespace FrameForge.UI
 
             int pad = Ui.Px(24);
             int toggleW = Ui.Px(48);
-            int segW = Ui.Px(200);
+            int segW = Ui.Px(168);
 
             PlaceHeader(genCard, pad);
             langTitle.SetBounds(pad, Ui.Px(40), Ui.Px(80), Ui.Px(28));
@@ -2981,9 +3036,9 @@ namespace FrameForge.UI
             int segMemW = Ui.Px(160);
             memAutoTitle.SetBounds(pad, Ui.Px(44), rightW - pad * 2 - toggleW - Ui.Px(10), Ui.Px(20));
             tgMemAuto.SetBounds(rightW - pad - toggleW, Ui.Px(46), toggleW, Ui.Px(24));
-            segMemMode.SetBounds(pad, Ui.Px(66), segMemW, Ui.Px(28));
-            sldThreshold.SetBounds(pad, Ui.Px(98), rightW - pad * 2, Ui.Px(40));
-            memInfo.SetBounds(pad, memH - Ui.Px(20), rightW - pad * 2, Ui.Px(18));
+            segMemMode.SetBounds(pad, Ui.Px(68), segMemW, Ui.Px(26));
+            sldThreshold.SetBounds(pad, Ui.Px(100), rightW - pad * 2, Ui.Px(40));
+            memInfo.SetBounds(pad, memH - Ui.Px(22), rightW - pad * 2, Ui.Px(18));
 
             PlaceHeader(fpsCard, pad);
             fpsStatus.SetBounds(pad, Ui.Px(44), rightW - pad * 2, Ui.Px(20));
@@ -2992,8 +3047,7 @@ namespace FrameForge.UI
             btnFps.SetBounds(rightW - pad - bw, fpsH - bh - Ui.Px(14), bw, bh);
 
             PlaceHeader(rtssCard, pad);
-            // 状态行独占第一行,启停按钮放到卸载按钮左边,两者并排靠右。
-            rtssTitle.SetBounds(pad, Ui.Px(42), rightW - pad * 2, Ui.Px(22));
+            // 状态行与按钮同一行,说明放到下一行,不再和按钮抢宽度。
             LayoutRtssButtons();
 
             // 管理员卡与关于卡会吃掉窗口剩余的整块高度:把多出来的空白
@@ -3052,7 +3106,11 @@ namespace FrameForge.UI
             aboutName.SetBounds(pad, Ui.Px(44) + aboutExtra / 8, colW - pad * 2, Ui.Px(22));
             aboutNotice.SetBounds(pad, Ui.Px(70) + aboutExtra * 2 / 8, colW - pad * 2, Ui.Px(30));
             aboutEnv.SetBounds(pad, Ui.Px(104) + aboutExtra * 5 / 8, colW - pad * 2, Ui.Px(18));
-            btnLog.SetBounds(pad, Ui.Px(128) + aboutExtra * 7 / 8, bw, bh);
+            // 日志与“立即检查”并排,给更新一个不用进设置开关的入口。
+            int btnHalf = (colW - pad * 2 - Ui.Px(8)) / 2;
+            int aboutBtnY = Ui.Px(128) + aboutExtra * 7 / 8;
+            btnLog.SetBounds(pad, aboutBtnY, btnHalf, bh);
+            btnCheckUpdate.SetBounds(pad + btnHalf + Ui.Px(8), aboutBtnY, btnHalf, bh);
         }
 
         private static void PlaceHeader(Card c, int pad)

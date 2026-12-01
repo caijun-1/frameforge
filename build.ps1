@@ -30,6 +30,15 @@ if ($manifest -notmatch ('version="' + [regex]::Escape($asmVer) + '"')) {
     throw "app.manifest version mismatch: expected $asmVer"
 }
 
+# 属性页读的是 AssemblyFileVersion；它和 InformationalVersion 漂移过,
+# 导致界面显示 1.7.0、资源管理器里还是 1.6.5。这里一并卡住。
+$verRaw = Get-Content $verFile -Raw -Encoding UTF8
+foreach ($attr in @("AssemblyVersion", "AssemblyFileVersion")) {
+    if ($verRaw -notmatch ($attr + '\("' + [regex]::Escape($asmVer) + '"\)')) {
+        throw ("src/Version.cs " + $attr + " mismatch: expected " + $asmVer)
+    }
+}
+
 $i18n = Get-Content (Join-Path $root "src\I18n.cs") -Raw -Encoding UTF8
 if ($i18n -notmatch ('"FrameForge ' + [regex]::Escape($ver) + '"')) {
     throw "src/I18n.cs set.version mismatch: expected FrameForge $ver"

@@ -13,12 +13,12 @@
   <img src="https://img.shields.io/badge/.NET%20Framework-4.8-512BD4" alt=".NET Framework 4.8">
   <img src="https://img.shields.io/badge/size-7%20MB-brightgreen" alt="size 7 MB">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
-  <img src="https://img.shields.io/badge/version-1.7.0-orange" alt="1.7.0">
+  <img src="https://img.shields.io/badge/version-1.7.1-orange" alt="1.7.1">
 </p>
 
-<p align="center"><a href="https://github.com/caijun-1/frameforge/releases/latest">下载最新版 (v1.7.0)</a> · <a href="https://caijun-1.github.io/frameforge/">项目主页</a> · <a href="#为什么选择-frameforge">对比优势</a> · <a href="README.en.md">English</a></p>
+<p align="center"><a href="https://github.com/caijun-1/frameforge/releases/latest">下载最新版 (v1.7.1)</a> · <a href="https://caijun-1.github.io/frameforge/">项目主页</a> · <a href="#为什么选择-frameforge">对比优势</a> · <a href="README.en.md">English</a></p>
 
-<p align="center"><img src="docs/social-preview.zh-CN.png" width="840" alt="FrameForge v1.7.0"></p>
+<p align="center"><img src="docs/social-preview.zh-CN.png" width="840" alt="FrameForge v1.7.1"></p>
 
 ---
 
@@ -308,6 +308,15 @@ frameforge/
 - 仅支持 Windows；Linux / macOS 不在计划内。
 
 ## 更新日志
+
+### v1.7.1
+
+> 叠加层自定义配色与更新可靠性版本：所有 FPS / 1% Low / 帧时间 / 环境信息的字母与数字都可单独取色，支持保存五套自定义预设并记住上次选择；重做调色面板与设置页布局，主窗口加大到 1140×790；修复更新器 DNS 失败、302 跳转与下载中断的恢复问题，并加入版本三属性一致校验。
+
+- **叠加层自定义配色**：8 个字段角色（FPS、1% Low、帧时间、标签、环境、数值、警告、高亮）可分别设置颜色，字母与数字分开控制；调色面板支持直接编辑 hex、选中即保存、再次点击「调色」即可重开；自定义配色与预设会在自绘叠加层、RTSS 输出和设置页预览三处保持一致。
+- **界面布局**：主窗口默认 1140×790、最小 1040×780，解决设置页底部被裁切；调色面板放大到 600×640，行距与色块加宽，整行可点；设置页内存卡、RTSS 卡与关于卡重新排版。
+- **更新器修复**：API 请求加入 DNS 失败重试与发布页 302 回退，下载支持断点重试；更新前检查安装目录可写，并校验新文件版本属性，避免升级后属性仍显示旧版本。
+- **版本一致性**：`AssemblyVersion`、`AssemblyFileVersion`、`AssemblyInformationalVersion` 三者必须一致，`build.ps1` 与更新器同时校验，杜绝「界面 1.7.0、属性 1.6.5」。
 
 ### v1.7.0
 

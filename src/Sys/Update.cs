@@ -26,6 +26,7 @@ namespace FrameForge.Sys
         private static string latestUrl = "";
         private static string exeUrl = "";
         private static string shaUrl = "";
+        private static string lastError = "";
         private static int busy;
 
         public static string LatestTag { get { lock (Gate) { return latestTag; } } }
@@ -33,6 +34,8 @@ namespace FrameForge.Sys
         public static string ExeUrl { get { lock (Gate) { return exeUrl; } } }
         public static string ShaUrl { get { lock (Gate) { return shaUrl; } } }
         public static bool Busy { get { return Volatile.Read(ref busy) != 0; } }
+        /// <summary>最近一次检查失败的原因;为空表示成功。界面靠它区分“已是最新”和“没连上”。</summary>
+        public static string LastError { get { lock (Gate) { return lastError; } } }
 
         public static string CurrentVersion
         {
@@ -54,30 +57,15 @@ namespace FrameForge.Sys
             Thread t = new Thread(delegate()
             {
                 bool newer = false;
+                lock (Gate) { lastError = ""; }
                 try
                 {
                     TryEnableTls12();
-                    string json = Get(Api);
-                    string tag = Field(json, "tag_name");
-                    string url = Field(json, "html_url");
-                    if (tag.Length > 0)
-                    {
-                        string nextTag = Fix(tag).TrimStart('v', 'V');
-                        string nextUrl = url.Length > 0 ? Fix(url) : FallbackUrl;
-                        string nextExe = Asset(json, "FrameForge.exe");
-                        string nextSha = Asset(json, "FrameForge.exe.sha256");
-                        lock (Gate)
-                        {
-                            latestTag = nextTag;
-                            latestUrl = nextUrl;
-                            exeUrl = nextExe;
-                            shaUrl = nextSha;
-                        }
-                        newer = Compare(nextTag, CurrentVersion) > 0;
-                    }
+                    newer = Resolve();
                 }
                 catch (Exception ex)
                 {
+                    lock (Gate) { lastError = ex.Message; }
                     Log.Write("update check failed: " + ex.Message);
                 }
                 finally
@@ -93,6 +81,80 @@ namespace FrameForge.Sys
             t.IsBackground = true;
             t.Name = "update-check";
             t.Start();
+        }
+
+        /// <summary>
+        /// 先问 API;API 被墙/解析失败时,改看发布页的 302 跳转推断 tag,
+        /// 再按命名规则拼出资产地址。两条链路互不依赖,避免一条不通就完全不能更新。
+        /// </summary>
+        private static bool Resolve()
+        {
+            string json = "";
+            string apiError = "";
+            for (int i = 0; i < 3 && json.Length == 0; i++)
+            {
+                try { json = Get(Api); }
+                catch (Exception ex)
+                {
+                    apiError = ex.Message;
+                    Thread.Sleep(500 * (i + 1));
+                }
+            }
+
+            string tag = json.Length > 0 ? Fix(Field(json, "tag_name")).Trim() : "";
+            if (tag.Length > 0)
+            {
+                string url = Fix(Field(json, "html_url"));
+                lock (Gate)
+                {
+                    latestTag = tag.TrimStart('v', 'V');
+                    latestUrl = url.Length > 0 ? url : FallbackUrl;
+                    exeUrl = Asset(json, "FrameForge.exe");
+                    shaUrl = Asset(json, "FrameForge.exe.sha256");
+                }
+                return Compare(LatestTag, CurrentVersion) > 0;
+            }
+
+            string htmlTag = LatestTagFromRedirect();
+            if (htmlTag.Length == 0)
+                throw new Exception(apiError.Length > 0 ? apiError : "release lookup failed");
+
+            lock (Gate)
+            {
+                latestTag = htmlTag.TrimStart('v', 'V');
+                latestUrl = "https://github.com/" + Repo + "/releases/tag/" + htmlTag;
+                exeUrl = "https://github.com/" + Repo + "/releases/download/" + htmlTag + "/FrameForge.exe";
+                shaUrl = "https://github.com/" + Repo + "/releases/download/" + htmlTag + "/FrameForge.exe.sha256";
+            }
+            Log.Write("update check used release redirect: " + htmlTag);
+            return Compare(LatestTag, CurrentVersion) > 0;
+        }
+
+        /// <summary>GET /releases/latest 会 302 到 /releases/tag/vX.Y.Z,只读响应头,不下载页面。</summary>
+        private static string LatestTagFromRedirect()
+        {
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(FallbackUrl);
+                req.UserAgent = "FrameForge/" + CurrentVersion;
+                req.AllowAutoRedirect = false;
+                req.Timeout = 8000;
+                req.ReadWriteTimeout = 8000;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse()) { }
+            }
+            catch (WebException we)
+            {
+                HttpWebResponse resp = we.Response as HttpWebResponse;
+                if (resp == null) return "";
+                if ((int)resp.StatusCode >= 300 && (int)resp.StatusCode < 400)
+                {
+                    string loc = resp.Headers["Location"] ?? "";
+                    int i = loc.IndexOf("/releases/tag/", StringComparison.OrdinalIgnoreCase);
+                    if (i >= 0) return loc.Substring(i + "/releases/tag/".Length).Trim('/');
+                }
+            }
+            catch (Exception) { }
+            return "";
         }
 
         public static void OpenDownloadPage()
@@ -138,6 +200,15 @@ namespace FrameForge.Sys
                     return I18n.T("upd.err.hash");
                 }
 
+                // 属性页的版本必须真的换新；历史上出现过界面 1.7.0、文件属性仍 1.6.5 的包。
+                string fileVer = "";
+                try { fileVer = FileVersionInfo.GetVersionInfo(tmp).FileVersion ?? ""; } catch (Exception) { }
+                if (fileVer.Length > 0 && !SameVersion(fileVer, LatestTag))
+                {
+                    try { File.Delete(tmp); } catch (Exception) { }
+                    return I18n.T("upd.err.ver", fileVer);
+                }
+
                 string err;
                 return LaunchInstaller(tmp, want, out err) ? "" : err;
             }
@@ -161,17 +232,46 @@ namespace FrameForge.Sys
 
         private static void DownloadFile(string url, string path, Action<int> progress)
         {
-            using (var wc = new WebClient())
+            Exception last = null;
+            // 国内到 GitHub 的连接经常在握手阶段断,单次失败不代表地址失效,重试三次。
+            for (int attempt = 0; attempt < 3; attempt++)
             {
-                wc.Headers.Add("User-Agent", "FrameForge/" + CurrentVersion);
-                if (progress != null)
-                    wc.DownloadProgressChanged += delegate(object sender, DownloadProgressChangedEventArgs e)
+                try
+                {
+                    using (var wc = new WebClient())
                     {
-                        try { progress(e.ProgressPercentage); }
-                        catch (Exception) { }
-                    };
-                wc.DownloadFile(new Uri(url), path);
+                        wc.Headers.Add("User-Agent", "FrameForge/" + CurrentVersion);
+                        if (progress != null)
+                            wc.DownloadProgressChanged += delegate(object sender, DownloadProgressChangedEventArgs e)
+                            {
+                                try { progress(e.ProgressPercentage); }
+                                catch (Exception) { }
+                            };
+                        wc.DownloadFile(new Uri(url), path);
+                    }
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    last = ex;
+                    try { if (File.Exists(path)) File.Delete(path); } catch (Exception) { }
+                    if (attempt < 2) Thread.Sleep(700 * (attempt + 1));
+                }
             }
+            throw last;
+        }
+
+        /// <summary>安装目录必须可写,否则脚本会静默复制失败、重启旧版。</summary>
+        private static bool CanWrite(string dir)
+        {
+            try
+            {
+                string probe = Path.Combine(dir, ".ff_write_" + Guid.NewGuid().ToString("N") + ".tmp");
+                using (var fs = new FileStream(probe, FileMode.CreateNew, FileAccess.Write,
+                    FileShare.None, 1, FileOptions.DeleteOnClose)) { }
+                return true;
+            }
+            catch (Exception) { return false; }
         }
 
         private static string HashFile(string path)
@@ -196,6 +296,29 @@ namespace FrameForge.Sys
             return m.Success ? m.Value.ToLowerInvariant() : "";
         }
 
+        /// <summary>只比前三段,兼容 1.7.0 与文件属性里的 1.7.0.0。</summary>
+        private static bool SameVersion(string fileVer, string tag)
+        {
+            string a = VersionKey(fileVer), b = VersionKey(tag);
+            return a.Length > 0 && b.Length > 0 && a == b;
+        }
+
+        private static string VersionKey(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            s = s.Trim().TrimStart('v', 'V');
+            string[] parts = s.Split('.');
+            string r = "";
+            for (int i = 0; i < parts.Length && i < 3; i++)
+            {
+                int n;
+                if (!int.TryParse(parts[i], out n)) return "";
+                if (i > 0) r += ".";
+                r += n.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
+            return r;
+        }
+
         /// <summary>写一个临时脚本:等本进程退出 -> 覆盖 exe -> 启动新版,失败时保留旧版。</summary>
         private static bool LaunchInstaller(string file, string wantHash, out string error)
         {
@@ -213,6 +336,13 @@ namespace FrameForge.Sys
                 int pid = Process.GetCurrentProcess().Id;
                 string exe = Native.ProcessPath(pid);
                 if (exe.Length == 0) exe = Process.GetCurrentProcess().MainModule.FileName;
+                string exeDir = Path.GetDirectoryName(exe);
+                if (exeDir.Length > 0 && !CanWrite(exeDir))
+                {
+                    try { File.Delete(file); } catch (Exception) { }
+                    error = I18n.T("upd.err.perm");
+                    return false;
+                }
                 // 如果当前程序本身是签名发布的,新包也必须通过同样的签名链与同发布者校验。
                 // 未签名构建(本地 csc 编译)不做此要求,否则自更新会被自己拦住。
                 if (FpsEngine.HasTrustedSignature(exe))

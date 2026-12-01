@@ -30,8 +30,23 @@ namespace FrameForge
         public bool OverlayLocked = true;
         // 底板风格：hud = 现代半透明毛玻璃 HUD（默认）；subtle = 轻透暗底；none = 纯文字无底板。
         public string OverlayBackdrop = "hud";
-        // 叠加层配色主题：cinnabar(水墨朱砂) | green(电竞绿) | pink(小飞机粉) | cyan(赛博青) | mono(极简白)
+        // 叠加层配色主题：cinnabar | green | pink | cyan | mono | custom(自定义颜色)
         public string OverlayTheme = "cinnabar";
+        // 自定义配色的八个角色色（#RRGGBB），仅在 OverlayTheme=custom 时生效。
+        public string OvFps = "#FF6B5B";
+        public string OvLow = "#FFB4A8";
+        public string OvFrame = "#F4C97A";
+        public string OvLabel = "#C6CBD4";
+        public string OvAmbient = "#8E96A4";
+        public string OvValue = "#F7F9FC";
+        public string OvWarn = "#FFD166";
+        public string OvHot = "#FF5252";
+        // 自定义配色的命名预设：name|#RRGGBB|…共 8 色，多条用 ; 分隔。
+        public string OvPresets = "";
+        // 当前套用的预设名；为空表示手调颜色。
+        public string OvPresetActive = "";
+        // 是否已经用某个预设初始化过自定义色，避免每次切回“调色”都被当前主题覆盖。
+        public bool OvCustomReady = false;
         // 温度告警：>= warn 变黄，> hot 变浅红；0 表示关闭该档。
         public int OverlayTempWarn = 70;
         public int OverlayTempHot = 83;
@@ -301,6 +316,17 @@ namespace FrameForge
                 case "overlaytheme":
                     OverlayTheme = ThemeKey(v);
                     break;
+                case "ovfps": OvFps = HexColor(v, OvFps); break;
+                case "ovlow": OvLow = HexColor(v, OvLow); break;
+                case "ovframe": OvFrame = HexColor(v, OvFrame); break;
+                case "ovlabel": OvLabel = HexColor(v, OvLabel); break;
+                case "ovambient": OvAmbient = HexColor(v, OvAmbient); break;
+                case "ovvalue": OvValue = HexColor(v, OvValue); break;
+                case "ovwarn": OvWarn = HexColor(v, OvWarn); break;
+                case "ovhot": OvHot = HexColor(v, OvHot); break;
+                case "ovpresets": OvPresets = v ?? ""; break;
+                case "ovpresetactive": OvPresetActive = v ?? ""; break;
+                case "ovcustomready": OvCustomReady = v == "1"; break;
                 case "overlaytempwarn": OverlayTempWarn = Math.Max(0, Math.Min(120, Int(v, 70))); break;
                 case "overlaytemphot": OverlayTempHot = Math.Max(0, Math.Min(120, Int(v, 83))); break;
                 case "overlaykeeppos": OverlayKeepPos = Bool(v, false); break;
@@ -394,6 +420,17 @@ namespace FrameForge
                 sb.AppendLine("rtssStacked=" + B(RtssStacked));
                 sb.AppendLine("overlayBackdrop=" + OverlayBackdrop);
                 sb.AppendLine("overlayTheme=" + OverlayTheme);
+                sb.AppendLine("ovFps=" + OvFps);
+                sb.AppendLine("ovLow=" + OvLow);
+                sb.AppendLine("ovFrame=" + OvFrame);
+                sb.AppendLine("ovLabel=" + OvLabel);
+                sb.AppendLine("ovAmbient=" + OvAmbient);
+                sb.AppendLine("ovValue=" + OvValue);
+                sb.AppendLine("ovWarn=" + OvWarn);
+                sb.AppendLine("ovHot=" + OvHot);
+                sb.AppendLine("ovPresets=" + OvPresets);
+                sb.AppendLine("ovPresetActive=" + OvPresetActive);
+                sb.AppendLine("ovCustomReady=" + B(OvCustomReady));
                 sb.AppendLine("overlayTempWarn=" + OverlayTempWarn.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("overlayTempHot=" + OverlayTempHot.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("overlayKeepPos=" + B(OverlayKeepPos));
@@ -731,10 +768,26 @@ namespace FrameForge
             if (string.Equals(s, "pink", StringComparison.OrdinalIgnoreCase)) return "pink";
             if (string.Equals(s, "cyan", StringComparison.OrdinalIgnoreCase)) return "cyan";
             if (string.Equals(s, "mono", StringComparison.OrdinalIgnoreCase)) return "mono";
+            if (string.Equals(s, "custom", StringComparison.OrdinalIgnoreCase)) return "custom";
             return "cinnabar";
         }
 
         private static string B(bool v) { return v ? "1" : "0"; }
+
+        /// <summary>手改 ini 时只接受 #RRGGBB,其他值一律回落默认色。</summary>
+        private static string HexColor(string v, string fallback)
+        {
+            if (string.IsNullOrEmpty(v)) return fallback;
+            string s = v.Trim();
+            if (s.Length != 7 || s[0] != '#') return fallback;
+            for (int i = 1; i < 7; i++)
+            {
+                char c = s[i];
+                bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!hex) return fallback;
+            }
+            return s.ToUpperInvariant();
+        }
 
         private static bool Bool(string v, bool fallback)
         {

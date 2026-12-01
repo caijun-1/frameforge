@@ -79,7 +79,11 @@ namespace FrameForge.UI
                     {
                         if (IsDisposed) return;
                         if (newer) ShowUpdateDialog();
-                        else if (manual) Toast(I18n.T("upd.latest"));
+                        else if (manual)
+                        {
+                            string err = UpdateCheck.LastError;
+                            Toast(err.Length > 0 ? I18n.T("upd.checkfail", err) : I18n.T("upd.latest"));
+                        }
                     });
                 }
                 catch (Exception ex)

@@ -694,6 +694,8 @@ namespace FrameForge.UI
     {
         public string[] Items = new string[0];
         public event EventHandler Changed;
+        /// <summary>每次点击都会触发（包括点已选中的项），用于“再点一次打开面板”这类交互。</summary>
+        public event Action<int> Clicked;
         /// <summary>选中胶囊颜色,为空时用主题色(野兽模式会改成红色)。</summary>
         public Color AccentColor = Color.Empty;
         private int sel;
@@ -771,7 +773,11 @@ namespace FrameForge.UI
         protected override void OnMouseDown(MouseEventArgs e)
         {
             int i = Hit(e.X);
-            if (i >= 0) Selected = i;
+            if (i >= 0)
+            {
+                Selected = i;
+                if (Clicked != null) Clicked(i);
+            }
             base.OnMouseDown(e);
         }
 

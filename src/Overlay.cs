@@ -41,7 +41,7 @@ namespace FrameForge
     /// </summary>
     public static class OverlayPalette
     {
-        public static readonly string[] ThemeKeys = { "cinnabar", "green", "pink", "cyan", "mono" };
+        public static readonly string[] ThemeKeys = { "cinnabar", "green", "pink", "cyan", "mono", "custom" };
 
         /// <summary>水墨朱砂（默认）：朱砂主视觉 + 暖金帧时间 + 月白数值，契合 FrameForge 整体风格。</summary>
         private static readonly OverlaySkin Cinnabar = new OverlaySkin
@@ -134,12 +134,71 @@ namespace FrameForge
             return rtss ? Pink : Green;
         }
 
+        /// <summary>按设置取配色：custom 时用用户自定义的八个角色色。</summary>
+        public static OverlaySkin FromSettings(Settings st)
+        {
+            if (st == null) return Cinnabar;
+            if (string.Equals(st.OverlayTheme, "custom", StringComparison.OrdinalIgnoreCase))
+                return Custom(st);
+            return For(st.OverlayTheme);
+        }
+
+        /// <summary>把设置里的 #RRGGBB 组成一套完整配色；非法值回落朱砂对应色。</summary>
+        public static OverlaySkin Custom(Settings st)
+        {
+            var s = new OverlaySkin();
+            s.Name = "custom";
+            s.Fps = ParseColor(st.OvFps, Cinnabar.Fps);
+            s.Low = ParseColor(st.OvLow, Cinnabar.Low);
+            s.Frame = ParseColor(st.OvFrame, Cinnabar.Frame);
+            s.Label = ParseColor(st.OvLabel, Cinnabar.Label);
+            s.Ambient = ParseColor(st.OvAmbient, Cinnabar.Ambient);
+            s.Value = ParseColor(st.OvValue, Cinnabar.Value);
+            s.Warn = ParseColor(st.OvWarn, Cinnabar.Warn);
+            s.Hot = ParseColor(st.OvHot, Cinnabar.Hot);
+            s.Accent = s.Fps;
+            return s;
+        }
+
+        private static Color ParseColor(string hex, Color fallback)
+        {
+            try
+            {
+                string s = (hex ?? "").Trim();
+                if (s.StartsWith("#", StringComparison.Ordinal)) s = s.Substring(1);
+                if (s.Length != 6) return fallback;
+                int v = int.Parse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+                return Color.FromArgb(255, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
+            }
+            catch (Exception) { return fallback; }
+        }
+
         /// <summary>RTSS 内嵌颜色标签要 AARRGGBB；这里只取 RGB，alpha 固定 FF。</summary>
         public static string RgbHex(Color c)
         {
             return c.R.ToString("X2", CultureInfo.InvariantCulture)
                  + c.G.ToString("X2", CultureInfo.InvariantCulture)
                  + c.B.ToString("X2", CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>#RRGGBB，供设置文件持久化。</summary>
+        public static string Hex(Color c)
+        {
+            return "#" + RgbHex(c);
+        }
+
+        /// <summary>切到自定义前把当前预设的颜色抄过来，避免颜色突然跳变。</summary>
+        public static void SeedCustom(Settings st, OverlaySkin skin)
+        {
+            if (st == null || skin == null) return;
+            st.OvFps = Hex(skin.Fps);
+            st.OvLow = Hex(skin.Low);
+            st.OvFrame = Hex(skin.Frame);
+            st.OvLabel = Hex(skin.Label);
+            st.OvAmbient = Hex(skin.Ambient);
+            st.OvValue = Hex(skin.Value);
+            st.OvWarn = Hex(skin.Warn);
+            st.OvHot = Hex(skin.Hot);
         }
     }
 
@@ -308,7 +367,7 @@ namespace FrameForge
 
             toastTitle = title ?? "";
             toastDetail = detail ?? "";
-            toastAccent = accent.A > 0 ? accent : OverlayPalette.For(st.OverlayTheme).Accent;
+            toastAccent = accent.A > 0 ? accent : OverlayPalette.FromSettings(st).Accent;
             toastUntil = DateTime.UtcNow.AddMilliseconds(dur);
             toastActive = true;
             lastKey = "";
@@ -604,7 +663,7 @@ namespace FrameForge
                 }
 
                 string style = st.OverlayStyle;
-                OverlaySkin skin = OverlayPalette.For(st.OverlayTheme);
+                OverlaySkin skin = OverlayPalette.FromSettings(st);
                 List<Row> rows = BuildRows(st, skin, last, fps, low, low01, frameTime, DateTime.Now, upFrom);
 
                 bool miniData = st.ShowFps || st.ShowLow || st.ShowGpuTemp;
@@ -810,7 +869,7 @@ namespace FrameForge
             float dpiScale = g.DpiX >= 96f ? (g.DpiX / 96f) : 1f;
             if (dpiScale > 2.25f) dpiScale = 2.25f;
 
-            OverlaySkin skin = OverlayPalette.For(st.OverlayTheme);
+            OverlaySkin skin = OverlayPalette.FromSettings(st);
             var sample = new SysSample();
             sample.Cpu = 38;
             sample.Gpu = 76;
@@ -1767,7 +1826,7 @@ namespace FrameForge
             for (int t = 0; t < OverlayPalette.ThemeKeys.Length; t++)
             {
                 st.OverlayTheme = OverlayPalette.ThemeKeys[t];
-                OverlaySkin skin = OverlayPalette.For(st.OverlayTheme);
+                OverlaySkin skin = OverlayPalette.FromSettings(st);
                 List<Row> rows = BuildRows(st, skin, s, 144, 112, 86, 6.9, now, now.AddMinutes(-12));
 
                 st.RtssStacked = true;

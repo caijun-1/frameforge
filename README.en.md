@@ -13,17 +13,17 @@ One-Click Reversible Boost · PresentMon / RTSS Modern HUD · Hardware Screen Fi
   <img src="https://img.shields.io/badge/.NET%20Framework-4.8-512BD4" alt=".NET Framework 4.8">
   <img src="https://img.shields.io/badge/size-7%20MB-brightgreen" alt="size 7 MB">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
-  <img src="https://img.shields.io/badge/version-1.7.0-orange" alt="1.7.0">
+  <img src="https://img.shields.io/badge/version-1.7.1-orange" alt="1.7.1">
 </p>
 
 <p align="center">
-  <a href="https://github.com/caijun-1/frameforge/releases/latest">Download Latest (v1.7.0)</a> ·
+  <a href="https://github.com/caijun-1/frameforge/releases/latest">Download Latest (v1.7.1)</a> ·
   <a href="https://caijun-1.github.io/frameforge/">Website</a> ·
   <a href="#why-frameforge">Why FrameForge</a> ·
   <a href="README.md">简体中文</a>
 </p>
 
-<p align="center"><img src="docs/social-preview.png" width="840" alt="FrameForge v1.7.0"></p>
+<p align="center"><img src="docs/social-preview.png" width="840" alt="FrameForge v1.7.1"></p>
 
 ---
 
@@ -114,6 +114,15 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ---
 
 ## Recent Changelog
+
+### v1.7.1
+
+> Overlay custom colours and update reliability release: every FPS / 1% Low / frametime / ambient field gets an individually tunable colour for letters and numbers, with five savable custom presets that remember the last choice; the colour panel and settings layout are rebuilt, the main window grows to 1140×790, and the updater now recovers from DNS failures, 302 redirects and interrupted downloads while enforcing three-way version consistency.
+
+- **Custom overlay colours**: Eight field roles (FPS, 1% Low, frametime, label, ambient, value, warning, hot) each expose their own colour, with letters and numbers controlled separately. The panel supports direct hex editing, saves on selection, reopens by clicking "Colours" again, and stays in sync across the layered overlay, RTSS output and the settings preview.
+- **Layout**: Default window size is now 1140×790 with a 1040×780 minimum, fixing the clipped settings page; the colour panel expands to 600×640 with wider rows and fully clickable swatches; the memory, RTSS and about cards are reflowed.
+- **Updater fixes**: API requests retry on DNS failures and fall back to the release-page 302 redirect, downloads resume after interruption, the install directory is checked for writability, and the downloaded binary's version attributes are verified.
+- **Version consistency**: `AssemblyVersion`, `AssemblyFileVersion` and `AssemblyInformationalVersion` must match; both `build.ps1` and the updater validate this to prevent "UI says 1.7.0, properties say 1.6.5".
 
 ### v1.7.0
 
