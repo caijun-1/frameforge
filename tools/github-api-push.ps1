@@ -10,8 +10,17 @@ param(
 $ErrorActionPreference = "Stop"
 Set-Location $Root
 
-$cred = "protocol=https`nhost=github.com`n`n" | git credential fill
-$tok = ($cred | Where-Object { $_ -like "password=*" }) -replace '^password=', ''
+# 用临时文件重定向标准输入:powershell -File 下管道和 Process 写 stdin 都可能丢 protocol 行。
+$inFile = [System.IO.Path]::GetTempFileName()
+$outFile = [System.IO.Path]::GetTempFileName()
+[System.IO.File]::WriteAllText($inFile, "protocol=https`nhost=github.com`n`n", (New-Object System.Text.ASCIIEncoding))
+$gp = Start-Process -FilePath "git" -ArgumentList "credential fill" -RedirectStandardInput $inFile -RedirectStandardOutput $outFile -NoNewWindow -Wait -PassThru
+$credText = [System.IO.File]::ReadAllText($outFile)
+Remove-Item $inFile, $outFile -Force
+$tok = ""
+foreach ($line in ($credText -split "`n")) {
+    if ($line -like "password=*") { $tok = $line.Substring(9).Trim(); break }
+}
 if (-not $tok) { throw "no stored github credential; run: git credential fill and log in once" }
 $H = @{
     Authorization = "token $tok"
@@ -31,9 +40,15 @@ $ref = Api GET "https://api.github.com/repos/$Repo/git/ref/heads/$Branch" $null
 $remoteSha = $ref.object.sha
 Write-Host "remote=$remoteSha"
 if ($remoteSha -eq $localSha) { Write-Host "already pushed"; return }
-if ($remoteSha -ne $parentSha) { throw "remote head is not the parent of the local commit; refusing to rewrite history" }
 
-$parentTree = (Api GET "https://api.github.com/repos/$Repo/git/commits/$parentSha" $null).tree.sha
+$baseSha = $remoteSha
+$parentTree = (git rev-parse "$parentSha^{tree}").Trim()
+if ($remoteSha -ne $parentSha) {
+    # 哈希因提交消息/编码差异漂移时,只要远端 tree 与本地父提交一致,历史内容仍然相同。
+    $remoteTree = (Api GET "https://api.github.com/repos/$Repo/git/commits/$remoteSha" $null).tree.sha
+    if ($remoteTree -ne $parentTree) { throw "remote head is not the parent of the local commit; refusing to rewrite history" }
+    Write-Host "remote hash differs but tree matches; basing on remote commit"
+}
 $files = @(git diff --name-only $parentSha $localSha)
 Write-Host ("changed files: " + $files.Count)
 
@@ -76,7 +91,7 @@ $msg = ((git log -1 --format=%B) -join "`n").TrimEnd()
 $commitBody = @{
     message   = $msg
     tree      = $tree.sha
-    parents   = @($parentSha)
+    parents   = @($baseSha)
     author    = @{ name = $an; email = $ae; date = $ad }
     committer = @{ name = $cn; email = $ce; date = $cd }
 }

@@ -10,13 +10,23 @@ param(
     [string]$Target = "",
     [string[]]$Notes = @(),
     [string[]]$Assets = @(),
+    [string]$UpdateId = "",
     [switch]$Draft
 )
 
 $ErrorActionPreference = "Stop"
 
-$cred = "protocol=https`nhost=github.com`n`n" | git credential fill
-$tok = ($cred | Where-Object { $_ -like "password=*" }) -replace '^password=', ''
+# 用临时文件重定向标准输入:powershell -File 下管道和 Process 写 stdin 都可能丢 protocol 行。
+$inFile = [System.IO.Path]::GetTempFileName()
+$outFile = [System.IO.Path]::GetTempFileName()
+[System.IO.File]::WriteAllText($inFile, "protocol=https`nhost=github.com`n`n", (New-Object System.Text.ASCIIEncoding))
+$gp = Start-Process -FilePath "git" -ArgumentList "credential fill" -RedirectStandardInput $inFile -RedirectStandardOutput $outFile -NoNewWindow -Wait -PassThru
+$credText = [System.IO.File]::ReadAllText($outFile)
+Remove-Item $inFile, $outFile -Force
+$tok = ""
+foreach ($line in ($credText -split "`n")) {
+    if ($line -like "password=*") { $tok = $line.Substring(9).Trim(); break }
+}
 if (-not $tok) { throw "no stored github credential; run: git credential fill and log in once" }
 $H = @{ Authorization = "token $tok"; "User-Agent" = "FrameForge-Release"; Accept = "application/vnd.github+json" }
 
@@ -44,10 +54,16 @@ $payload = @{
 } | ConvertTo-Json -Depth 5
 
 # 必须按 UTF-8 字节提交，否则中文会触发 GitHub 的 JSON 解析错误。
-$release = Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$Repo/releases" `
-    -Headers $H -Body ([Text.Encoding]::UTF8.GetBytes($payload)) `
-    -ContentType "application/json; charset=utf-8" -TimeoutSec 180
-Write-Host ("release: " + $release.html_url + " id=" + $release.id)
+$bytes = [Text.Encoding]::UTF8.GetBytes($payload)
+if ($UpdateId) {
+    $release = Invoke-RestMethod -Method Patch -Uri ("https://api.github.com/repos/$Repo/releases/" + $UpdateId) `
+        -Headers $H -Body $bytes -ContentType "application/json; charset=utf-8" -TimeoutSec 180
+    Write-Host ("release updated: " + $release.html_url + " id=" + $release.id)
+} else {
+    $release = Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$Repo/releases" `
+        -Headers $H -Body $bytes -ContentType "application/json; charset=utf-8" -TimeoutSec 180
+    Write-Host ("release: " + $release.html_url + " id=" + $release.id)
+}
 
 foreach ($file in $Assets) {
     if (-not (Test-Path $file)) { Write-Warning "asset not found: $file"; continue }
