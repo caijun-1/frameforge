@@ -13,17 +13,17 @@ One-Click Reversible Boost · PresentMon / RTSS Modern HUD · Hardware Screen Fi
   <img src="https://img.shields.io/badge/.NET%20Framework-4.8-512BD4" alt=".NET Framework 4.8">
   <img src="https://img.shields.io/badge/size-7%20MB-brightgreen" alt="size 7 MB">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
-  <img src="https://img.shields.io/badge/version-1.7.1-orange" alt="1.7.1">
+  <img src="https://img.shields.io/badge/version-1.7.1.1-orange" alt="1.7.1.1">
 </p>
 
 <p align="center">
-  <a href="https://github.com/caijun-1/frameforge/releases/latest">Download Latest (v1.7.1)</a> ·
+  <a href="https://github.com/caijun-1/frameforge/releases/latest">Download Latest (v1.7.1.1)</a> ·
   <a href="https://caijun-1.github.io/frameforge/">Website</a> ·
   <a href="#why-frameforge">Why FrameForge</a> ·
   <a href="README.md">简体中文</a>
 </p>
 
-<p align="center"><img src="docs/social-preview.png" width="840" alt="FrameForge v1.7.1"></p>
+<p align="center"><img src="docs/social-preview.png" width="840" alt="FrameForge v1.7.1.1"></p>
 
 ---
 
@@ -114,6 +114,15 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ---
 
 ## Recent Changelog
+
+### v1.7.1.1
+
+> Game detection precision release: tightens automatic detection so non-game apps are no longer treated as games just because they are fullscreen or in the foreground, with broader exclusions for desktop window classes and utility processes.
+
+- **Precise detection**: The score threshold rises from 50 to 80, so being in the foreground alone can no longer qualify a window. Processes without a known game entry, game-library path or engine signature must now be fullscreen and use significant 3D GPU resources.
+- **Desktop app exclusions**: Added WinForms, WPF, Qt, Java AWT, CEF and console window classes, plus processes such as Wallpaper Engine, Lossless Scaling, VTube Studio, benchmark/monitoring tools, terminals, remote streaming, virtual machines, chat and note apps.
+- **My Games**: Utility entries are filtered again when the game list is synced, so previously mis-scanned software cannot keep triggering false detection.
+- Upgrade notes: Replace `FrameForge.exe` to upgrade. Existing settings, game lists and session history remain compatible.
 
 ### v1.7.1
 

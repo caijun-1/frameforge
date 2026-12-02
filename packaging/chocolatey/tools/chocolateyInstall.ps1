@@ -8,8 +8,8 @@ $toolsDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $packageArgs = @{
   packageName   = $env:ChocolateyPackageName
   fileFullPath  = Join-Path $toolsDir 'FrameForge.exe'
-  url           = 'https://github.com/caijun-1/frameforge/releases/download/v1.7.0/FrameForge.exe'
-  checksum      = 'E22FA7696E5A0AA19E787BE38C4E1B2EA9891A32EEC6CFE129C286B70B5C89AF'
+  url           = 'https://github.com/caijun-1/frameforge/releases/download/v1.7.1.1/FrameForge.exe'
+  checksum      = '7C3D0854B32F41FF3667E7A01F2E8A8613361EA230AE11B96047447D7392CCE6'
   checksumType  = 'sha256'
 }
 

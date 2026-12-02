@@ -1110,7 +1110,8 @@ namespace FrameForge.Sys
             string[] bad = new string[]
             {
                 "soundtrack", "dedicated server", "steamworks", "proton", "steam linux runtime",
-                "redistributable", "wallpaper engine", "3dmark", "benchmark", "sdk", "runtime",
+                "redistributable", "wallpaper engine", "lossless scaling", "vtube studio",
+                "3dmark", "benchmark", "furmark", "occt", "sdk", "runtime",
                 "visual c++", "directx", ".net framework", "更新程序", "运行库",
                 // 反作弊组件自己也有一条卸载项,名字就是 AntiCheatExpert 之类。
                 "anticheat", "anti-cheat", "反作弊", "battleye", "easyanticheat"

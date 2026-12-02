@@ -907,6 +907,15 @@ namespace FrameForge.Sys
                 || p.IndexOf("\\cef\\") >= 0 || p.IndexOf("\\commonredist\\") >= 0
                 || p.IndexOf("\\redistributables\\") >= 0 || p.IndexOf("\\steamworks shared\\") >= 0)
                 return false;
+            // Steam 库里也卖工具:壁纸引擎、超分缩放、虚拟主播、跑分软件都装在
+            // steamapps\common 下,不按目录排掉就会在自动识别里被当成游戏。
+            if (p.IndexOf("\\wallpaper engine\\") >= 0
+                || p.IndexOf("\\lossless scaling\\") >= 0
+                || p.IndexOf("\\vtube studio\\") >= 0
+                || p.IndexOf("\\3dmark\\") >= 0
+                || p.IndexOf("\\occt\\") >= 0
+                || p.IndexOf("\\furmark\\") >= 0)
+                return false;
             // 反作弊组件同样装在游戏目录下(如 steamapps\common\PUBG\BattlEye\),
             // 不能因为"在游戏目录里"就当成游戏本体。
             if (ProcessGuardList.IsAntiCheatPath(path))

@@ -84,7 +84,8 @@ namespace FrameForge.Sys
         // 识别成功过的游戏进程。加载/菜单/切窗口时 GPU 和窗口特征会短暂变弱,
         // 记住它能避免状态来回跳。
         private static readonly Dictionary<int, DateTime> confirmedGames = new Dictionary<int, DateTime>();
-        private const int GameScore = 50;
+        // 门槛必须高于“仅在前台”这一项(60),否则任何前台窗口都会被当成游戏。
+        private const int GameScore = 80;
 
         // 用户手动指定的判定:pin 命中的进程无条件算游戏,block 命中的永远不算。
         // 自动识别终究是启发式的,这两个名单让用户能一锤定音。
@@ -125,7 +126,11 @@ namespace FrameForge.Sys
                     for (int i = 0; i < names.Length; i++)
                     {
                         string n = CleanProcName(names[i]);
-                        if (n.Length > 0) knownGames.Add(n);
+                        if (n.Length == 0) continue;
+                        // 「我的游戏」来自扫描,历史上可能混进壁纸引擎、跑分工具之类;
+                        // 同步时按同一套非游戏规则再筛一遍,避免它们让自动识别永远当成游戏。
+                        if (IsNonGameName(n) || IsUtilityName(n)) continue;
+                        knownGames.Add(n);
                     }
                 }
             }
@@ -729,16 +734,23 @@ namespace FrameForge.Sys
 
             int score = 0;
             int level = KnownGameLevel(wi.Pid, wi.Name);
+            bool gameClass = IsGameClass(wi.Class);
+            double gpu = GpuPid3D(wi.Pid);
+
+            // 没有任何“身份特征”的窗口不下结论:前台、铺满屏幕只能说明它在用桌面,
+            // 说明不了它是游戏。编辑器、下载器、播放器都曾靠这两条混进来。
+            // 未收录且非引擎程序的冷门游戏,只有“全屏 + 高 3D 占用”才算强信号。
+            if (level == 0 && !gameClass && !(wi.Covers && gpu >= 10)) return 0;
+
             if (level >= 3) score += 70;        // 内置游戏库明确认识
             else if (level == 2) score += 55;   // 装在游戏平台目录里
             else if (level == 1) score += 35;   // 只是加载了 Unity/Unreal 引擎
 
-            if (IsGameClass(wi.Class)) score += 30;
+            if (gameClass) score += 30;
             if (wi.Covers) score += 20;
             if (wi.Foreground) score += 60;
             if (wi.Width >= 640 && wi.Height >= 360) score += 5;
 
-            double gpu = GpuPid3D(wi.Pid);
             if (gpu >= 10) score += 50;
             else if (gpu >= 3) score += 40;
             else if (gpu >= 1) score += 15;
@@ -1229,6 +1241,44 @@ namespace FrameForge.Sys
                 case "wallpaper32":
                 case "wallpaper64":
                 case "wallpaperengine":
+                // Steam 库里的工具类应用:装在游戏目录但不该被当成游戏加速
+                case "losslessscaling":
+                case "vtubestudio":
+                case "live2dviewerex":
+                // 跑分 / 硬件监控:GPU 3D 占用很高,却是测试工具
+                case "3dmark":
+                case "3dmarktimespy":
+                case "furmark":
+                case "cinebench":
+                case "gpuz":
+                case "cpuz":
+                case "hwinfo":
+                case "hwinfo64":
+                case "aida64":
+                case "occt":
+                case "fraps":
+                // 开发 / 终端 / 远程桌面
+                case "code":
+                case "devenv":
+                case "windowsterminal":
+                case "powershell":
+                case "pwsh":
+                case "cmd":
+                case "conhost":
+                case "openconsole":
+                case "mstsc":
+                case "parsec":
+                case "sunshine":
+                case "moonlight":
+                case "vmware":
+                case "virtualbox":
+                case "virtualboxvm":
+                // 聊天 / 笔记
+                case "notion":
+                case "obsidian":
+                case "slack":
+                case "line":
+                case "kook":
                     return true;
                 default:
                     return false;
@@ -1265,6 +1315,8 @@ namespace FrameForge.Sys
             "desktoppet", "desktop_pet", "shimeji", "vpet", "live2d",
             "virtualkeyboard", "touchkeyboard", "onboard", "tabtip", "textinput", "inputapp",
             "overlay", "msiafterburner", "rtss", "wallpaper32", "wallpaper64",
+            "wallpaperengine", "losslessscaling", "vtubestudio", "benchmark",
+            "furmark", "3dmark", "cinebench", "gpuz", "cpuz", "hwinfo", "aida64",
             "xunyou", "biubiu", "leigod", "qiyou", "uugame"
         };
 
@@ -1377,6 +1429,15 @@ namespace FrameForge.Sys
             if (cls.StartsWith("IEFrame", StringComparison.OrdinalIgnoreCase)) return true;
             if (cls.StartsWith("ApplicationFrameWindow", StringComparison.OrdinalIgnoreCase)) return true;
             if (cls.StartsWith("Windows.UI.Core", StringComparison.OrdinalIgnoreCase)) return true;
+            // 桌面软件的常见窗口类:WinForms / WPF / Qt / Java / CEF 外壳。
+            // 它们全屏时和游戏窗口尺寸一样,但都不是游戏本体。
+            if (cls.StartsWith("WindowsForms10", StringComparison.OrdinalIgnoreCase)) return true;
+            if (cls.StartsWith("HwndWrapper", StringComparison.OrdinalIgnoreCase)) return true;
+            if (cls.StartsWith("Qt5", StringComparison.OrdinalIgnoreCase)
+                || cls.StartsWith("Qt6", StringComparison.OrdinalIgnoreCase)) return true;
+            if (cls.StartsWith("SunAwt", StringComparison.OrdinalIgnoreCase)) return true;
+            if (cls.StartsWith("CefBrowserWindow", StringComparison.OrdinalIgnoreCase)) return true;
+            if (cls.StartsWith("ConsoleWindowClass", StringComparison.OrdinalIgnoreCase)) return true;
             return false;
         }
 

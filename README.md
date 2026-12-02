@@ -13,12 +13,12 @@
   <img src="https://img.shields.io/badge/.NET%20Framework-4.8-512BD4" alt=".NET Framework 4.8">
   <img src="https://img.shields.io/badge/size-7%20MB-brightgreen" alt="size 7 MB">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
-  <img src="https://img.shields.io/badge/version-1.7.1-orange" alt="1.7.1">
+  <img src="https://img.shields.io/badge/version-1.7.1.1-orange" alt="1.7.1.1">
 </p>
 
-<p align="center"><a href="https://github.com/caijun-1/frameforge/releases/latest">下载最新版 (v1.7.1)</a> · <a href="https://caijun-1.github.io/frameforge/">项目主页</a> · <a href="#为什么选择-frameforge">对比优势</a> · <a href="README.en.md">English</a></p>
+<p align="center"><a href="https://github.com/caijun-1/frameforge/releases/latest">下载最新版 (v1.7.1.1)</a> · <a href="https://caijun-1.github.io/frameforge/">项目主页</a> · <a href="#为什么选择-frameforge">对比优势</a> · <a href="README.en.md">English</a></p>
 
-<p align="center"><img src="docs/social-preview.zh-CN.png" width="840" alt="FrameForge v1.7.1"></p>
+<p align="center"><img src="docs/social-preview.zh-CN.png" width="840" alt="FrameForge v1.7.1.1"></p>
 
 ---
 
@@ -308,6 +308,15 @@ frameforge/
 - 仅支持 Windows；Linux / macOS 不在计划内。
 
 ## 更新日志
+
+### v1.7.1.1
+
+> 游戏识别精准度修复版本：收紧自动识别门槛，非游戏软件不再因为全屏或处于前台就被当成游戏；同时补充桌面工具窗口类与常见工具进程的排除规则。
+
+- **精准识别**：判定门槛从 50 提高到 80，“仅在前台”不再能单独过关；没有内置库、游戏目录或引擎特征的进程，必须同时满足全屏与高 3D 占用才可能被识别为游戏。
+- **排除桌面软件**：新增 WinForms、WPF、Qt、Java AWT、CEF、控制台等窗口类排除，以及壁纸引擎、Lossless Scaling、VTube Studio、跑分/监控工具、终端、远程串流、虚拟机、聊天与笔记软件等进程排除。
+- **我的游戏**：同步游戏名单时再过滤一次工具类条目，避免历史上误扫进去的软件让自动识别持续误判。
+- 升级说明：覆盖 `FrameForge.exe` 即可升级，旧配置、游戏名单与战绩历史自动兼容。
 
 ### v1.7.1
 
