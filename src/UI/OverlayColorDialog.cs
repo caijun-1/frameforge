@@ -10,8 +10,9 @@ using FrameForge.Sys;
 namespace FrameForge.UI
 {
     /// <summary>
-    /// 叠加层「调色台」：预设一键套用 + 画面实时预览 + 取色盘，改动即时作用到叠加层，
-    /// 取消会整体回滚。八个角色色仍写回 Settings，自绘 HUD / RTSS / 设置页预览共用。
+    /// 叠加层「调色台」：左侧一列颜色角色，右侧取色区，预设放在取色区下方。
+    /// 改动即时作用到叠加层，取消整体回滚；八个角色色仍写回 Settings，
+    /// 自绘 HUD / RTSS / 设置页预览共用。
     /// </summary>
     public sealed class OverlayColorDialog : Form
     {
@@ -58,7 +59,9 @@ namespace FrameForge.UI
         private readonly List<Chip> chips = new List<Chip>();
         private readonly Rectangle[] roleRects = new Rectangle[8];
         private readonly Rectangle[] quickRects = new Rectangle[12];
-        private Rectangle closeR, previewR, svR, hueR, hexBoxR;
+
+        private Rectangle closeR, previewR, editSwatchR, svR, hueR, hexBoxR, sysR;
+        private Rectangle rolesLabelR, swatchesLabelR, presetsLabelR;
         private int sel;
         private float hue, sat = 1f, val = 1f;
         private int drag;             // 1 = SV, 2 = 色相
@@ -91,7 +94,7 @@ namespace FrameForge.UI
             BackColor = Theme.Card;
             DoubleBuffered = true;
             KeyPreview = true;
-            ClientSize = new Size(Ui.Px(760), Ui.Px(584));
+            ClientSize = new Size(Ui.Px(840), Ui.Px(640));
 
             OverlaySkin skin = OverlayPalette.Custom(settings);
             colors[0] = skin.Fps; colors[1] = skin.Low; colors[2] = skin.Frame; colors[3] = skin.Label;
@@ -100,8 +103,46 @@ namespace FrameForge.UI
             LoadHsv();
             BuildLayout();
             BuildChips();
+            BuildControls();
             LayoutChips();
+            UpdateButtons();
+        }
 
+        // ---------------- 布局 ----------------
+
+        private void BuildLayout()
+        {
+            int pad = Ui.Px(30);
+            int w = ClientSize.Width;
+
+            closeR = new Rectangle(w - pad - Ui.Px(24), Ui.Px(20), Ui.Px(28), Ui.Px(28));
+
+            // 左侧：实时预览 + 单列角色
+            previewR = new Rectangle(pad, Ui.Px(84), Ui.Px(340), Ui.Px(116));
+            rolesLabelR = new Rectangle(pad, Ui.Px(206), Ui.Px(300), Ui.Px(18));
+            for (int i = 0; i < 8; i++)
+                roleRects[i] = new Rectangle(pad, Ui.Px(228) + i * Ui.Px(40), Ui.Px(340), Ui.Px(36));
+
+            // 右侧：当前角色 + 取色 + 常用色 + 预设
+            int rx = Ui.Px(404);
+            editSwatchR = new Rectangle(rx, Ui.Px(84), Ui.Px(40), Ui.Px(40));
+            hexBoxR = new Rectangle(Ui.Px(600), Ui.Px(88), Ui.Px(104), Ui.Px(32));
+            sysR = new Rectangle(Ui.Px(714), Ui.Px(88), Ui.Px(96), Ui.Px(32));
+
+            svR = new Rectangle(rx, Ui.Px(144), Ui.Px(356), Ui.Px(196));
+            hueR = new Rectangle(Ui.Px(770), Ui.Px(144), Ui.Px(24), Ui.Px(196));
+
+            swatchesLabelR = new Rectangle(rx, Ui.Px(352), Ui.Px(220), Ui.Px(18));
+            int qs = Ui.Px(24);
+            int qgap = Ui.Px(10);
+            for (int i = 0; i < 12; i++)
+                quickRects[i] = new Rectangle(rx + i * (qs + qgap), Ui.Px(372), qs, qs);
+
+            presetsLabelR = new Rectangle(rx, Ui.Px(412), Ui.Px(160), Ui.Px(20));
+        }
+
+        private void BuildControls()
+        {
             hex = new TextBox();
             hex.BorderStyle = BorderStyle.None;
             hex.BackColor = Theme.CardAlt;
@@ -109,7 +150,8 @@ namespace FrameForge.UI
             hex.Font = Theme.F(10f, FontStyle.Regular);
             hex.MaxLength = 7;
             hex.CharacterCasing = CharacterCasing.Upper;
-            hex.SetBounds(hexBoxR.X + Ui.Px(12), hexBoxR.Y + (hexBoxR.Height - Ui.Px(18)) / 2, hexBoxR.Width - Ui.Px(24), Ui.Px(18));
+            hex.SetBounds(hexBoxR.X + Ui.Px(10), hexBoxR.Y + (hexBoxR.Height - Ui.Px(18)) / 2,
+                hexBoxR.Width - Ui.Px(20), Ui.Px(18));
             hex.TextChanged += delegate
             {
                 if (settingHex) return;
@@ -124,103 +166,65 @@ namespace FrameForge.UI
             Controls.Add(hex);
             SyncHex();
 
-            int pad = Ui.Px(28);
-            int bh = Ui.Px(36);
-            int by = ClientSize.Height - pad - bh + Ui.Px(8);
-
             var btnSys = new FlatButton();
             btnSys.Primary = false;
-            btnSys.FontPt = 9f;
+            btnSys.FontPt = 8.5f;
+            btnSys.Radius = 6;
             btnSys.Text = I18n.T("ov.cs.sys");
             btnSys.Click += delegate { SystemPick(); };
-            btnSys.SetBounds(hexBoxR.Right + Ui.Px(10), hexBoxR.Y, svR.Right - hexBoxR.Right - Ui.Px(10) + Ui.Px(36), hexBoxR.Height);
+            btnSys.SetBounds(sysR.X, sysR.Y, sysR.Width, sysR.Height);
             Controls.Add(btnSys);
-
-            var btnReset = new FlatButton();
-            btnReset.Primary = false;
-            btnReset.FontPt = 9.5f;
-            btnReset.Text = I18n.T("ov.colors.reset");
-            btnReset.Click += delegate { ApplyChipColors(Builtin[0]); };
-            btnReset.SetBounds(pad, by, Ui.Px(112), bh);
-            Controls.Add(btnReset);
 
             btnSave = new FlatButton();
             btnSave.Primary = false;
-            btnSave.FontPt = 9.5f;
+            btnSave.FontPt = 8.5f;
+            btnSave.Radius = 6;
             btnSave.Text = I18n.T("ov.preset.save");
             btnSave.Click += delegate { SavePreset(); };
-            btnSave.SetBounds(pad + Ui.Px(122), by, Ui.Px(112), bh);
+            btnSave.SetBounds(Ui.Px(700), Ui.Px(408), Ui.Px(110), Ui.Px(28));
             Controls.Add(btnSave);
 
             btnDel = new FlatButton();
             btnDel.Primary = false;
-            btnDel.FontPt = 9.5f;
+            btnDel.FontPt = 8.5f;
+            btnDel.Radius = 6;
             btnDel.Text = I18n.T("ov.preset.del");
             btnDel.Click += delegate { DeletePreset(); };
-            btnDel.SetBounds(pad + Ui.Px(244), by, Ui.Px(84), bh);
+            btnDel.SetBounds(Ui.Px(610), Ui.Px(408), Ui.Px(80), Ui.Px(28));
             Controls.Add(btnDel);
+
+            var btnReset = new FlatButton();
+            btnReset.Primary = false;
+            btnReset.FontPt = 9f;
+            btnReset.Text = I18n.T("ov.colors.reset");
+            btnReset.Click += delegate { ApplyChipColors(Builtin[0]); st.OvPresetActive = ""; };
+            btnReset.SetBounds(Ui.Px(30), Ui.Px(574), Ui.Px(110), Ui.Px(36));
+            Controls.Add(btnReset);
 
             var btnCancel = new FlatButton();
             btnCancel.Primary = false;
             btnCancel.FontPt = 9.5f;
             btnCancel.Text = I18n.T("dialog.cancel");
             btnCancel.Click += delegate { CancelAll(); };
-            btnCancel.SetBounds(ClientSize.Width - pad - Ui.Px(208), by, Ui.Px(96), bh);
+            btnCancel.SetBounds(Ui.Px(600), Ui.Px(574), Ui.Px(96), Ui.Px(36));
             Controls.Add(btnCancel);
 
             var btnOk = new FlatButton();
             btnOk.Primary = true;
             btnOk.FontPt = 9.5f;
             btnOk.Text = I18n.T("ov.cs.apply");
-            btnOk.Click += delegate
-            {
-                st.OvPresetActive = MatchUserPreset();
-                DialogResult = DialogResult.OK;
-                Close();
-            };
-            btnOk.SetBounds(ClientSize.Width - pad - Ui.Px(104), by, Ui.Px(104), bh);
+            btnOk.Click += delegate { ApplyAndClose(); };
+            btnOk.SetBounds(Ui.Px(706), Ui.Px(574), Ui.Px(104), Ui.Px(36));
             Controls.Add(btnOk);
 
             KeyDown += delegate(object o, KeyEventArgs k)
             {
-                if (k.KeyCode == Keys.Escape) CancelAll();
+                if (k.KeyCode == Keys.Escape) { CancelAll(); return; }
+                if (hex != null && hex.Focused) return;
+                if (k.KeyCode == Keys.Up) { SelectRole((sel + 7) % 8); k.Handled = true; }
+                else if (k.KeyCode == Keys.Down) { SelectRole((sel + 1) % 8); k.Handled = true; }
+                else if (k.KeyCode == Keys.Enter && !(ActiveControl is FlatButton)) { ApplyAndClose(); k.Handled = true; }
             };
-            UpdateButtons();
-        }
-
-        // ---------------- 布局 ----------------
-
-        private void BuildLayout()
-        {
-            int pad = Ui.Px(28);
-            int w = ClientSize.Width;
-            closeR = new Rectangle(w - pad - Ui.Px(24), Ui.Px(20), Ui.Px(28), Ui.Px(28));
-
-            int top = Ui.Px(158);
-            int leftW = Ui.Px(336);
-            previewR = new Rectangle(pad, top, leftW, Ui.Px(108));
-
-            int tileW = (leftW - Ui.Px(8)) / 2;
-            int tileH = Ui.Px(42);
-            int ty = previewR.Bottom + Ui.Px(34);
-            for (int i = 0; i < 8; i++)
-            {
-                int col = i % 2, row = i / 2;
-                roleRects[i] = new Rectangle(pad + col * (tileW + Ui.Px(8)), ty + row * (tileH + Ui.Px(7)), tileW, tileH);
-            }
-
-            int rx = pad + leftW + Ui.Px(30);
-            int rw = w - pad - rx;
-            int hueW = Ui.Px(22);
-            svR = new Rectangle(rx, top, rw - hueW - Ui.Px(12), Ui.Px(176));
-            hueR = new Rectangle(svR.Right + Ui.Px(12), top, hueW, svR.Height);
-            hexBoxR = new Rectangle(rx, svR.Bottom + Ui.Px(14), Ui.Px(118), Ui.Px(32));
-
-            int qy = hexBoxR.Bottom + Ui.Px(36);
-            int qs = Ui.Px(34);
-            int gap = (rw - qs * 6) / 5;
-            for (int i = 0; i < 12; i++)
-                quickRects[i] = new Rectangle(rx + (i % 6) * (qs + gap), qy + (i / 6) * (qs + Ui.Px(8)), qs, qs);
         }
 
         private void BuildChips()
@@ -266,19 +270,22 @@ namespace FrameForge.UI
             return r;
         }
 
+        /// <summary>预设按两到三行排列；超出可视区的条目不再布局，避免压住底部按钮。</summary>
         private void LayoutChips()
         {
-            int pad = Ui.Px(28);
-            int x = pad, y = Ui.Px(98), h = Ui.Px(30);
-            int maxX = ClientSize.Width - pad;
+            int x = Ui.Px(404), y = Ui.Px(442);
+            int h = Ui.Px(30), gap = Ui.Px(6);
+            int maxX = ClientSize.Width - Ui.Px(30);
+            int maxY = Ui.Px(550);
             Font f = Theme.F(9f, FontStyle.Regular);
             for (int i = 0; i < chips.Count; i++)
             {
                 int tw = TextRenderer.MeasureText(chips[i].Name, f, new Size(1000, 100), TextFormatFlags.NoPadding).Width;
-                int w = Ui.Px(16) + Ui.Px(44) + Ui.Px(8) + tw + Ui.Px(12);
-                if (x + w > maxX) { x = pad; y += h + Ui.Px(8); }
+                int w = Ui.Px(12) + Ui.Px(30) + Ui.Px(8) + tw + Ui.Px(12);
+                if (x + w > maxX) { x = Ui.Px(404); y += h + gap; }
+                if (y + h > maxY) { chips[i].Rect = Rectangle.Empty; continue; }
                 chips[i].Rect = new Rectangle(x, y, w, h);
-                x += w + Ui.Px(8);
+                x += w + gap;
             }
         }
 
@@ -334,8 +341,11 @@ namespace FrameForge.UI
 
         private void SyncHex()
         {
+            if (hex == null) return;
             settingHex = true;
             hex.Text = OverlayPalette.Hex(colors[sel]);
+            // 把光标放到末尾，避免打开面板时整段文字被系统蓝底选中。
+            hex.Select(hex.TextLength, 0);
             settingHex = false;
         }
 
@@ -394,6 +404,13 @@ namespace FrameForge.UI
             }
         }
 
+        private void ApplyAndClose()
+        {
+            st.OvPresetActive = MatchUserPreset();
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+
         private void CancelAll()
         {
             // 回滚到打开前的状态
@@ -436,7 +453,7 @@ namespace FrameForge.UI
             int m = MatchChip();
             bool userMatch = m >= 0 && !chips[m].Builtin;
             if (btnDel != null) btnDel.Visible = userMatch;
-            if (btnSave != null) btnSave.Visible = m < 0 || !userMatch;
+            if (btnSave != null) btnSave.Visible = true;
         }
 
         private void SavePreset()
@@ -552,9 +569,15 @@ namespace FrameForge.UI
             Point p = e.Location;
             if (closeR.Contains(p)) { CancelAll(); return; }
             for (int i = 0; i < chips.Count; i++)
-                if (chips[i].Rect.Contains(p)) { ApplyChipColors(chips[i].Hex); return; }
+            {
+                if (chips[i].Rect.IsEmpty || !chips[i].Rect.Contains(p)) continue;
+                ApplyChipColors(chips[i].Hex);
+                st.OvPresetActive = chips[i].Builtin ? "" : chips[i].Name;
+                return;
+            }
             for (int i = 0; i < 8; i++)
                 if (roleRects[i].Contains(p)) { SelectRole(i); return; }
+            if (editSwatchR.Contains(p)) { SystemPick(); return; }
             for (int i = 0; i < 12; i++)
             {
                 if (!quickRects[i].Contains(p)) continue;
@@ -578,11 +601,13 @@ namespace FrameForge.UI
             if (drag == 1) { PickSv(e.Location); return; }
             if (drag == 2) { PickHue(e.Location); return; }
             int hc = -1, hr = -1, hq = -1;
-            for (int i = 0; i < chips.Count; i++) if (chips[i].Rect.Contains(e.Location)) hc = i;
+            for (int i = 0; i < chips.Count; i++)
+                if (!chips[i].Rect.IsEmpty && chips[i].Rect.Contains(e.Location)) hc = i;
             for (int i = 0; i < 8; i++) if (roleRects[i].Contains(e.Location)) hr = i;
             for (int i = 0; i < 12; i++) if (quickRects[i].Contains(e.Location)) hq = i;
             bool cl = closeR.Contains(e.Location);
-            bool hand = hc >= 0 || hr >= 0 || hq >= 0 || cl || svR.Contains(e.Location) || hueR.Contains(e.Location);
+            bool hand = hc >= 0 || hr >= 0 || hq >= 0 || cl || editSwatchR.Contains(e.Location)
+                || svR.Contains(e.Location) || hueR.Contains(e.Location);
             Cursor = hand ? Cursors.Hand : Cursors.Default;
             if (hc != hoverChip || hr != hoverRole || hq != hoverQuick || cl != hoverClose)
             {
@@ -637,7 +662,15 @@ namespace FrameForge.UI
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && svBmp != null) { svBmp.Dispose(); svBmp = null; }
+            if (disposing)
+            {
+                if (svBmp != null) { svBmp.Dispose(); svBmp = null; }
+                foreach (Font f in monoFonts.Values)
+                {
+                    try { f.Dispose(); } catch (Exception) { }
+                }
+                monoFonts.Clear();
+            }
             base.Dispose(disposing);
         }
 
@@ -653,7 +686,7 @@ namespace FrameForge.UI
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-            int pad = Ui.Px(28);
+            int pad = Ui.Px(30);
 
             using (GraphicsPath p = Ui.Round(new RectangleF(0, 0, Width - 1, Height - 1), Ui.Fp(8)))
             using (Pen pen = new Pen(Theme.Border, 1f))
@@ -661,19 +694,32 @@ namespace FrameForge.UI
 
             Lbl(g, I18n.T("ov.colors.title"), 15f, FontStyle.Bold,
                 new Rectangle(pad, Ui.Px(22), Width - pad * 2 - Ui.Px(40), Ui.Px(30)), Theme.Text, ContentAlignment.MiddleLeft);
-            Lbl(g, I18n.T("ov.cs.live"), 9f, FontStyle.Regular,
-                new Rectangle(pad, Ui.Px(54), Width - pad * 2, Ui.Px(22)), Theme.Sub, ContentAlignment.MiddleLeft);
+            Lbl(g, I18n.T("ov.cs.live"), 8.5f, FontStyle.Regular,
+                new Rectangle(pad, Ui.Px(50), Width - pad * 2, Ui.Px(20)), Theme.Sub, ContentAlignment.MiddleLeft);
             PaintClose(g);
 
-            Lbl(g, I18n.T("ov.preset"), 9f, FontStyle.Bold,
-                new Rectangle(pad, Ui.Px(78), Ui.Px(200), Ui.Px(16)), Theme.Sub, ContentAlignment.MiddleLeft);
+            // 左侧
+            PaintPreview(g);
+            Lbl(g, I18n.T("ov.cs.roles"), 9f, FontStyle.Bold, rolesLabelR, Theme.Sub, ContentAlignment.MiddleLeft);
+            PaintRoles(g);
+
+            // 右侧当前角色
+            PaintEditHeader(g);
+
+            // 取色区
+            PaintPicker(g);
+
+            Lbl(g, I18n.T("ov.cs.swatches"), 9f, FontStyle.Bold, swatchesLabelR, Theme.Sub, ContentAlignment.MiddleLeft);
+            PaintQuick(g);
+
+            Lbl(g, I18n.T("ov.preset"), 9f, FontStyle.Bold, presetsLabelR, Theme.Sub, ContentAlignment.MiddleLeft);
             PaintChips(g);
 
-            PaintPreview(g);
-            Lbl(g, I18n.T("ov.cs.roles"), 9f, FontStyle.Bold,
-                new Rectangle(pad, previewR.Bottom + Ui.Px(10), Ui.Px(300), Ui.Px(18)), Theme.Sub, ContentAlignment.MiddleLeft);
-            PaintRoles(g);
-            PaintPicker(g);
+            // 底部分隔与提示
+            using (var pen = new Pen(Color.FromArgb(70, Theme.Border), 1f))
+                g.DrawLine(pen, pad, Ui.Px(560), Width - pad, Ui.Px(560));
+            Lbl(g, I18n.T("ov.cs.footer"), 8.5f, FontStyle.Regular,
+                new Rectangle(Ui.Px(156), Ui.Px(574), Ui.Px(420), Ui.Px(36)), Theme.Faint, ContentAlignment.MiddleLeft);
         }
 
         private void PaintClose(Graphics g)
@@ -692,30 +738,55 @@ namespace FrameForge.UI
             }
         }
 
+        private void PaintEditHeader(Graphics g)
+        {
+            // 当前编辑角色的色块，点它可直接打开系统取色器
+            using (GraphicsPath p = Ui.Round(editSwatchR, Ui.Fp(10)))
+            {
+                using (var b = new SolidBrush(colors[sel])) g.FillPath(b, p);
+                using (var pen = new Pen(Color.FromArgb(80, 128, 128, 128), 1f)) g.DrawPath(pen, p);
+            }
+            Lbl(g, I18n.T("ov.cs.editing"), 8f, FontStyle.Regular,
+                new Rectangle(editSwatchR.Right + Ui.Px(10), Ui.Px(84), Ui.Px(220), Ui.Px(16)),
+                Theme.Sub, ContentAlignment.MiddleLeft);
+            Lbl(g, I18n.T(RoleKeys[sel]), 10.5f, FontStyle.Bold,
+                new Rectangle(editSwatchR.Right + Ui.Px(10), Ui.Px(100), Ui.Px(240), Ui.Px(24)),
+                Theme.Text, ContentAlignment.MiddleLeft);
+
+            // HEX 输入框底
+            using (GraphicsPath p = Ui.Round(hexBoxR, Ui.Fp(6)))
+            {
+                using (var b = new SolidBrush(Theme.CardAlt)) g.FillPath(b, p);
+                using (var pen = new Pen(Theme.Border, 1f)) g.DrawPath(pen, p);
+            }
+        }
+
         private void PaintChips(Graphics g)
         {
             int active = MatchChip();
             for (int i = 0; i < chips.Count; i++)
             {
                 Chip c = chips[i];
+                if (c.Rect.IsEmpty) continue;
                 bool on = i == active;
-                using (GraphicsPath p = Ui.Round(c.Rect, Ui.Fp(8)))
+                using (GraphicsPath p = Ui.Round(c.Rect, Ui.Fp(7)))
                 {
-                    using (var b = new SolidBrush(on ? Theme.CardAlt : (i == hoverChip ? Theme.CardAlt : Theme.Card)))
+                    using (var b = new SolidBrush(on || i == hoverChip ? Theme.CardAlt : Theme.Card))
                         g.FillPath(b, p);
                     using (var pen = new Pen(on ? Theme.Accent : Theme.Border, on ? Ui.Fp(1.6f) : 1f))
                         g.DrawPath(pen, p);
                 }
-                int dot = Ui.Px(9);
+                int dot = Ui.Px(8);
                 int dx = c.Rect.X + Ui.Px(12);
                 int dy = c.Rect.Y + (c.Rect.Height - dot) / 2;
-                int[] show = { 0, 2, 5, 6 };
+                int[] show = { 0, 2, 5 };
                 for (int k = 0; k < show.Length; k++)
                 {
                     using (var b = new SolidBrush(FromHex(c.Hex[show[k]], Color.Gray)))
-                        g.FillEllipse(b, dx + k * (dot + Ui.Px(2)) - (k > 0 ? Ui.Px(2) * k : 0) + k * Ui.Px(2), dy, dot, dot);
+                        g.FillEllipse(b, dx + k * (dot + Ui.Px(3)), dy, dot, dot);
                 }
-                Rectangle tr = new Rectangle(c.Rect.X + Ui.Px(16) + Ui.Px(44), c.Rect.Y, c.Rect.Width - Ui.Px(16) - Ui.Px(44) - Ui.Px(6), c.Rect.Height);
+                Rectangle tr = new Rectangle(c.Rect.X + Ui.Px(12) + Ui.Px(30) + Ui.Px(8),
+                    c.Rect.Y, c.Rect.Width - Ui.Px(12) - Ui.Px(30) - Ui.Px(8) - Ui.Px(10), c.Rect.Height);
                 Lbl(g, c.Name, 9f, on ? FontStyle.Bold : FontStyle.Regular, tr, Theme.Text, ContentAlignment.MiddleLeft);
             }
         }
@@ -723,56 +794,111 @@ namespace FrameForge.UI
         private void PaintPreview(Graphics g)
         {
             Rectangle r = previewR;
-            using (GraphicsPath p = Ui.Round(r, Ui.Fp(10)))
+            // 预览区域只留一圈发丝线，不再铺黑底；HUD 半透明浮在对话框表面上。
+            using (GraphicsPath p = Ui.Round(r, Ui.Fp(8)))
+            using (var pen = new Pen(Color.FromArgb(70, Theme.Border), 1f))
+                g.DrawPath(pen, p);
+
+            Rectangle hud = new Rectangle(r.X + Ui.Px(14), r.Y + Ui.Px(14),
+                r.Width - Ui.Px(28), r.Height - Ui.Px(28));
+            using (GraphicsPath p = Ui.Round(hud, Ui.Fp(6)))
             {
-                using (var br = new LinearGradientBrush(r, Color.FromArgb(255, 14, 18, 24), Color.FromArgb(255, 32, 40, 52), 35f))
-                    g.FillPath(br, p);
-                GraphicsState gs = g.Save();
-                g.SetClip(p, CombineMode.Intersect);
-                // 氛围光：角色「氛围」色铺在底边，直观看出它的作用
-                using (var gb = new LinearGradientBrush(new Rectangle(r.X, r.Bottom - Ui.Px(44), r.Width, Ui.Px(46)),
-                    Color.FromArgb(0, colors[4]), Color.FromArgb(120, colors[4]), 90f))
-                    g.FillRectangle(gb, r.X, r.Bottom - Ui.Px(44), r.Width, Ui.Px(46));
-                g.Restore(gs);
-                using (var pen = new Pen(Theme.Border, 1f)) g.DrawPath(pen, p);
+                Color fill = Theme.Dark
+                    ? Color.FromArgb(235, 34, 36, 42)
+                    : Color.FromArgb(210, 20, 22, 28);
+                using (var b = new SolidBrush(fill)) g.FillPath(b, p);
+                using (var pen = new Pen(Color.FromArgb(40, 255, 255, 255), 1f)) g.DrawPath(pen, p);
             }
 
-            // HUD 小面板
-            Rectangle hud = new Rectangle(r.X + Ui.Px(16), r.Y + Ui.Px(14), r.Width - Ui.Px(32), r.Height - Ui.Px(28));
-            using (GraphicsPath p = Ui.Round(hud, Ui.Fp(8)))
+            // 左侧刻度规：只用中性发丝线，主刻度取 FPS 色，作为这块预览的签名细节。
+            int sx = hud.X + Ui.Px(6);
+            int sy = hud.Y + Ui.Px(10);
+            int sh = hud.Height - Ui.Px(20);
+            using (var pen = new Pen(Color.FromArgb(44, 255, 255, 255), 1f))
             {
-                using (var b = new SolidBrush(Color.FromArgb(150, 8, 10, 14))) g.FillPath(b, p);
-                using (var pen = new Pen(Color.FromArgb(150, colors[2]), Ui.Fp(1.2f))) g.DrawPath(pen, p);
+                g.DrawLine(pen, sx + Ui.Px(2), sy, sx + Ui.Px(2), sy + sh);
+                for (int i = 0; i <= 4; i++)
+                {
+                    int ty = sy + i * (sh / 4);
+                    int len = i == 2 ? Ui.Px(7) : Ui.Px(4);
+                    g.DrawLine(pen, sx, ty, sx + len, ty);
+                }
             }
-            Font big = Theme.F(19f, FontStyle.Bold);
-            Font mid = Theme.F(10f, FontStyle.Bold);
-            Font sm = Theme.F(9f, FontStyle.Regular);
-            int x = hud.X + Ui.Px(14);
-            int y = hud.Y + Ui.Px(8);
-            float fx = Seg(g, "144", big, x, y, colors[0]);
-            fx = Seg(g, " FPS", sm, fx, y + Ui.Px(9), colors[3]);
-            fx += Ui.Px(14);
-            fx = Seg(g, "1% ", sm, fx, y + Ui.Px(9), colors[3]);
-            Seg(g, "96", mid, fx, y + Ui.Px(7), colors[1]);
+            using (var pen = new Pen(Color.FromArgb(170, colors[0]), 1f))
+                g.DrawLine(pen, sx, sy + sh / 2, sx + Ui.Px(9), sy + sh / 2);
 
-            int y2 = hud.Y + Ui.Px(50);
-            float x2 = Seg(g, "6.9 ms", mid, x, y2, colors[2]);
-            x2 += Ui.Px(16);
-            x2 = Seg(g, "CPU ", sm, x2, y2 + Ui.Px(1), colors[3]);
-            x2 = Seg(g, "37%", mid, x2, y2, colors[5]);
-            x2 += Ui.Px(16);
-            x2 = Seg(g, "GPU ", sm, x2, y2 + Ui.Px(1), colors[3]);
-            x2 = Seg(g, "74°C", mid, x2, y2, colors[6]);
-            x2 += Ui.Px(12);
-            Seg(g, "91°C", mid, x2, y2, colors[7]);
+            int cx = hud.X + Ui.Px(16);
+            int top = hud.Y + Ui.Px(7);
+            int mid = hud.Y + Ui.Px(54);
+
+            // 第一行：FPS / 1% Low / 帧时间
+            Lbl(g, "fps", 7.5f, FontStyle.Regular,
+                new Rectangle(cx, top, Ui.Px(40), Ui.Px(11)), colors[3], ContentAlignment.MiddleLeft);
+            Font bigF = Mono(17f);
+            Font smallF = Mono(10.5f);
+            int valY = top + Ui.Px(10);
+            Txt(g, "144", bigF, cx, valY, colors[0]);
+
+            int lowX = cx + Ui.Px(58);
+            Lbl(g, "1% low", 7.5f, FontStyle.Regular,
+                new Rectangle(lowX, top, Ui.Px(52), Ui.Px(11)), colors[3], ContentAlignment.MiddleLeft);
+            // 小号读数和大号 FPS 共用基线，避免 96 / 6.9 ms 浮在数字上方。
+            int smallY = valY + bigF.Height - smallF.Height;
+            Txt(g, "96", smallF, lowX, smallY, colors[1]);
+
+            using (var pen = new Pen(Color.FromArgb(30, 255, 255, 255), 1f))
+                g.DrawLine(pen, lowX + Ui.Px(40), top + Ui.Px(3), lowX + Ui.Px(40), mid - Ui.Px(6));
+
+            int frX = lowX + Ui.Px(52);
+            Lbl(g, "frame", 7.5f, FontStyle.Regular,
+                new Rectangle(frX, top, Ui.Px(60), Ui.Px(11)), colors[3], ContentAlignment.MiddleLeft);
+            Txt(g, "6.9 ms", smallF, frX, smallY, colors[2]);
+
+            // 时间用氛围色，但字号压到最小，只做辅助信息
+            TextRenderer.DrawText(g, "00:42:17", Mono(8f),
+                new Rectangle(hud.Right - Ui.Px(78), top + Ui.Px(1), Ui.Px(64), Ui.Px(12)), colors[4],
+                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding
+                | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            using (var pen = new Pen(Color.FromArgb(28, 255, 255, 255), 1f))
+                g.DrawLine(pen, hud.X + Ui.Px(12), mid, hud.Right - Ui.Px(12), mid);
+
+            // 第二行：CPU / GPU / 过热
+            int by = mid + Ui.Px(7);
+            Pair(g, "cpu", "37%", cx, by, colors[5]);
+            Pair(g, "gpu", "74°C", cx + Ui.Px(104), by, colors[6]);
+            Pair(g, "hot", "91°C", cx + Ui.Px(196), by, colors[7]);
         }
 
-        private static float Seg(Graphics g, string text, Font f, float x, int y, Color c)
+        private static void Txt(Graphics g, string text, Font f, int x, int y, Color c)
         {
-            TextRenderer.DrawText(g, text, f, new Point((int)x, y), c,
+            TextRenderer.DrawText(g, text, f, new Point(x, y), c,
                 TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-            return x + TextRenderer.MeasureText(g, text, f, new Size(int.MaxValue, int.MaxValue),
-                TextFormatFlags.NoPadding).Width;
+        }
+
+        private void Pair(Graphics g, string label, string value, int x, int y, Color c)
+        {
+            Lbl(g, label, 7.5f, FontStyle.Regular,
+                new Rectangle(x, y, Ui.Px(26), Ui.Px(11)), colors[3], ContentAlignment.MiddleLeft);
+            Txt(g, value, Mono(10.5f), x + Ui.Px(26), y - Ui.Px(1), c);
+        }
+
+        private readonly Dictionary<string, Font> monoFonts = new Dictionary<string, Font>();
+
+        /// <summary>读数统一走等宽字体，避免帧率跳动时数字左右抖。</summary>
+        private Font Mono(float pt)
+        {
+            string key = pt.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+            Font f;
+            if (monoFonts.TryGetValue(key, out f)) return f;
+            try { f = new Font("Consolas", pt, FontStyle.Regular, GraphicsUnit.Point); }
+            catch
+            {
+                try { f = new Font(FontFamily.GenericMonospace, pt, FontStyle.Regular, GraphicsUnit.Point); }
+                catch { return Theme.F(pt, FontStyle.Regular); }
+            }
+            monoFonts[key] = f;
+            return f;
         }
 
         private void PaintRoles(Graphics g)
@@ -784,16 +910,34 @@ namespace FrameForge.UI
                 using (GraphicsPath p = Ui.Round(r, Ui.Fp(8)))
                 {
                     using (var b = new SolidBrush(on || i == hoverRole ? Theme.CardAlt : Theme.Card)) g.FillPath(b, p);
-                    using (var pen = new Pen(on ? Theme.Accent : Theme.Border, on ? Ui.Fp(1.8f) : 1f)) g.DrawPath(pen, p);
+                    using (var pen = new Pen(on ? Theme.Accent : Theme.Border, on ? Ui.Fp(1.6f) : 1f)) g.DrawPath(pen, p);
                 }
-                int d = Ui.Px(24);
-                Rectangle sw = new Rectangle(r.X + Ui.Px(10), r.Y + (r.Height - d) / 2, d, d);
+                int d = Ui.Px(18);
+                Rectangle sw = new Rectangle(r.X + Ui.Px(12), r.Y + (r.Height - d) / 2, d, d);
                 using (var b = new SolidBrush(colors[i])) g.FillEllipse(b, sw);
                 using (var pen = new Pen(Color.FromArgb(70, 128, 128, 128), 1f)) g.DrawEllipse(pen, sw);
-                Rectangle nr = new Rectangle(sw.Right + Ui.Px(10), r.Y + Ui.Px(5), r.Width - d - Ui.Px(30), Ui.Px(18));
-                Lbl(g, I18n.T(RoleKeys[i]), 9.5f, on ? FontStyle.Bold : FontStyle.Regular, nr, Theme.Text, ContentAlignment.MiddleLeft);
-                Rectangle hr = new Rectangle(nr.X, r.Y + Ui.Px(22), nr.Width, Ui.Px(15));
-                Lbl(g, OverlayPalette.Hex(colors[i]).ToUpperInvariant(), 8f, FontStyle.Regular, hr, Theme.Sub, ContentAlignment.MiddleLeft);
+
+                Rectangle nr = new Rectangle(sw.Right + Ui.Px(10), r.Y, r.Width - d - Ui.Px(110), r.Height);
+                Lbl(g, I18n.T(RoleKeys[i]), 9.3f, on ? FontStyle.Bold : FontStyle.Regular, nr, Theme.Text, ContentAlignment.MiddleLeft);
+
+                Rectangle hr = new Rectangle(r.Right - Ui.Px(86), r.Y, Ui.Px(74), r.Height);
+                Lbl(g, OverlayPalette.Hex(colors[i]).ToUpperInvariant(), 8f, FontStyle.Regular, hr, Theme.Sub, ContentAlignment.MiddleRight);
+            }
+        }
+
+        private void PaintQuick(Graphics g)
+        {
+            string cur = OverlayPalette.Hex(colors[sel]);
+            for (int i = 0; i < 12; i++)
+            {
+                Rectangle r = quickRects[i];
+                bool on = string.Equals(Quick[i], cur, StringComparison.OrdinalIgnoreCase);
+                using (GraphicsPath p = Ui.Round(r, Ui.Fp(7)))
+                {
+                    using (var b = new SolidBrush(FromHex(Quick[i], Color.Gray))) g.FillPath(b, p);
+                    using (var pen = new Pen(on ? Theme.Accent : (i == hoverQuick ? Theme.Text : Theme.Border), on ? Ui.Fp(2.2f) : 1f))
+                        g.DrawPath(pen, p);
+                }
             }
         }
 
@@ -847,29 +991,6 @@ namespace FrameForge.UI
             {
                 using (var b = new SolidBrush(Color.White)) g.FillPath(b, p);
                 using (var pen = new Pen(Color.FromArgb(160, 0, 0, 0), 1f)) g.DrawPath(pen, p);
-            }
-
-            // HEX 框
-            using (GraphicsPath p = Ui.Round(hexBoxR, Ui.Fp(8)))
-            {
-                using (var b = new SolidBrush(Theme.CardAlt)) g.FillPath(b, p);
-                using (var pen = new Pen(Theme.Border, 1f)) g.DrawPath(pen, p);
-            }
-
-            // 常用色
-            Lbl(g, I18n.T("ov.cs.swatches"), 9f, FontStyle.Bold,
-                new Rectangle(svR.X, hexBoxR.Bottom + Ui.Px(12), Ui.Px(200), Ui.Px(18)), Theme.Sub, ContentAlignment.MiddleLeft);
-            string cur = OverlayPalette.Hex(colors[sel]);
-            for (int i = 0; i < 12; i++)
-            {
-                Rectangle r = quickRects[i];
-                bool on = string.Equals(Quick[i], cur, StringComparison.OrdinalIgnoreCase);
-                using (GraphicsPath p = Ui.Round(r, Ui.Fp(8)))
-                {
-                    using (var b = new SolidBrush(FromHex(Quick[i], Color.Gray))) g.FillPath(b, p);
-                    using (var pen = new Pen(on ? Theme.Accent : (i == hoverQuick ? Theme.Text : Theme.Border), on ? Ui.Fp(2.2f) : 1f))
-                        g.DrawPath(pen, p);
-                }
             }
         }
     }

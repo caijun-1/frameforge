@@ -13,17 +13,17 @@ One-Click Reversible Boost · PresentMon / RTSS Modern HUD · Hardware Screen Fi
   <img src="https://img.shields.io/badge/.NET%20Framework-4.8-512BD4" alt=".NET Framework 4.8">
   <img src="https://img.shields.io/badge/size-7%20MB-brightgreen" alt="size 7 MB">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
-  <img src="https://img.shields.io/badge/version-1.7.2-orange" alt="1.7.2">
+  <img src="https://img.shields.io/badge/version-1.7.2.1-orange" alt="1.7.2.1">
 </p>
 
 <p align="center">
-  <a href="https://github.com/caijun-1/frameforge/releases/latest">Download Latest (v1.7.2)</a> ·
+  <a href="https://github.com/caijun-1/frameforge/releases/latest">Download Latest (v1.7.2.1)</a> ·
   <a href="https://caijun-1.github.io/frameforge/">Website</a> ·
   <a href="#why-frameforge">Why FrameForge</a> ·
   <a href="README.md">简体中文</a>
 </p>
 
-<p align="center"><img src="docs/social-preview.png" width="840" alt="FrameForge v1.7.2"></p>
+<p align="center"><img src="docs/social-preview.png" width="840" alt="FrameForge v1.7.2.1"></p>
 
 ---
 
@@ -114,6 +114,16 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ---
 
 ## Recent Changelog
+
+### v1.7.2.1
+
+> Colour studio visual and usability revision. The colour roles and picker are reorganized, the preview becomes a calm instrument strip without a black backdrop, and it now blends into the light theme.
+
+- **Layout**: Eight colour roles and a live preview sit on the left; the picker, HEX field, quick colours and presets sit on the right. Presets use a three-row grid and no longer overlap the preview.
+- **Preview**: Removed gradients, glows and the black card. The HUD is a translucent instrument strip with tabular figures on a shared baseline, lowercase labels and colour reserved for temperature warnings.
+- **Controls**: Click the swatch to open the system picker; ↑/↓ switch roles, Enter applies, Esc cancels; HEX edits apply immediately.
+- **Presets**: Save and delete sit next to the preset list; delete appears only for user presets, and the selected preset is remembered.
+- Upgrade notes: Replace `FrameForge.exe` to upgrade. Settings, game lists and custom presets remain compatible.
 
 ### v1.7.2
 

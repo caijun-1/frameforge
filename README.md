@@ -13,12 +13,12 @@
   <img src="https://img.shields.io/badge/.NET%20Framework-4.8-512BD4" alt=".NET Framework 4.8">
   <img src="https://img.shields.io/badge/size-7%20MB-brightgreen" alt="size 7 MB">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
-  <img src="https://img.shields.io/badge/version-1.7.2-orange" alt="1.7.2">
+  <img src="https://img.shields.io/badge/version-1.7.2.1-orange" alt="1.7.2.1">
 </p>
 
-<p align="center"><a href="https://github.com/caijun-1/frameforge/releases/latest">下载最新版 (v1.7.2)</a> · <a href="https://caijun-1.github.io/frameforge/">项目主页</a> · <a href="#为什么选择-frameforge">对比优势</a> · <a href="README.en.md">English</a></p>
+<p align="center"><a href="https://github.com/caijun-1/frameforge/releases/latest">下载最新版 (v1.7.2.1)</a> · <a href="https://caijun-1.github.io/frameforge/">项目主页</a> · <a href="#为什么选择-frameforge">对比优势</a> · <a href="README.en.md">English</a></p>
 
-<p align="center"><img src="docs/social-preview.zh-CN.png" width="840" alt="FrameForge v1.7.2"></p>
+<p align="center"><img src="docs/social-preview.zh-CN.png" width="840" alt="FrameForge v1.7.2.1"></p>
 
 ---
 
@@ -308,6 +308,16 @@ frameforge/
 - 仅支持 Windows；Linux / macOS 不在计划内。
 
 ## 更新日志
+
+### v1.7.2.1
+
+> 调色台视觉与手感修订：重新编排颜色角色与取色区，预览改成仪表条样式并去掉黑色底板，亮色主题下也能自然融入。
+
+- **布局**：左侧单列显示 8 个颜色角色与实时预览，右侧集中取色、HEX、常用色和预设；预设改为三行网格，不会再压住预览区。
+- **预览**：去掉渐变、发光和黑色底卡，HUD 改为半透明仪表条；数字使用等宽字体并共用基线，标签降为小写小字号，只有温度警告保留强调色。
+- **操作**：点当前颜色大色块可直接打开系统取色器；支持 ↑/↓ 切换角色、Enter 应用、Esc 取消；HEX 输入即时生效。
+- **预设**：保存/删除按钮移到预设旁边，只有选中用户预设时才显示删除；预设选择会被记住。
+- 升级说明：覆盖 `FrameForge.exe` 即可升级，旧配置、游戏名单和自定义预设自动兼容。
 
 ### v1.7.2
 
