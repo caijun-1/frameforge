@@ -9,7 +9,7 @@ $packageArgs = @{
   packageName   = $env:ChocolateyPackageName
   fileFullPath  = Join-Path $toolsDir 'FrameForge.exe'
   url           = 'https://github.com/caijun-1/frameforge/releases/download/v1.7.2/FrameForge.exe'
-  checksum      = '7C3D0854B32F41FF3667E7A01F2E8A8613361EA230AE11B96047447D7392CCE6'
+  checksum      = '25262C08B304C45342D4D05683C1E64228A6C0E0DCC82CD05A527910C41DEF9C'
   checksumType  = 'sha256'
 }
 
