@@ -1624,13 +1624,24 @@ namespace FrameForge.UI
 
         private void OpenColorEditor()
         {
-            using (var dlg = new OverlayColorDialog(Host.St))
+            Action live = delegate
             {
-                if (dlg.ShowDialog(Host) != DialogResult.OK) return;
-                Host.St.OverlayTheme = "custom";
-                Host.St.Save();
                 if (Host.Ov != null) Host.Ov.ApplySettings();
                 preview.Invalidate();
+            };
+            using (var dlg = new OverlayColorDialog(Host.St, live))
+            {
+                if (dlg.ShowDialog(Host) != DialogResult.OK)
+                {
+                    // 取消:对话框已回滚颜色,这里同步分段选择。
+                    if (theme != null) theme.SetSilent(ThemeIndex(Host.St.OverlayTheme));
+                    if (rtssColor != null) rtssColor.SetSilent(ThemeIndex(Host.St.OverlayTheme));
+                    live();
+                    return;
+                }
+                Host.St.OverlayTheme = "custom";
+                Host.St.Save();
+                live();
             }
         }
 
@@ -5118,7 +5129,8 @@ namespace FrameForge.UI
                 Host.St.UpsertMyGame(name, path, "manual");
                 // 用户亲手加进来的,以前误点的「不是游戏」标记作废。
                 Host.St.UnblockName(proc);
-                Host.SaveSettingsSoon();
+                // 立刻落盘:手动添加的游戏不能因为延迟保存/崩溃而丢。
+                try { Host.St.Save(); } catch (Exception) { }
                 Host.SyncGameLibrary();
                 Reload();
                 list.SelectProc(proc);

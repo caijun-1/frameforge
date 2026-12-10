@@ -329,6 +329,15 @@ namespace FrameForge.Sys
             { "dunessandbox-win64-shipping", "沙丘：觉醒|Dune: Awakening" },
             { "killingfloor3", "杀戮空间3|Killing Floor 3" },
             { "arcraiders", "ARC Raiders|ARC Raiders" },
+            { "arcraiders-win64-shipping", "ARC Raiders|ARC Raiders" },
+            { "arcraiders-wingdk-shipping", "ARC Raiders|ARC Raiders" },
+            { "pioneergame", "ARC Raiders|ARC Raiders" },
+            { "pioneergame-win64-shipping", "ARC Raiders|ARC Raiders" },
+            { "pioneergame-wingdk-shipping", "ARC Raiders|ARC Raiders" },
+            { "discovery-e", "总决赛|THE FINALS" },
+            { "discovery-win64-shipping", "总决赛|THE FINALS" },
+            { "mhws", "怪物猎人：荒野|Monster Hunter Wilds" },
+            { "expedition33-win64-shipping", "光与影：33号远征队|Clair Obscur: Expedition 33" },
             { "marathon", "失落星船：马拉松|Marathon" },
             { "fc26", "EA SPORTS FC 26|EA SPORTS FC 26" },
             { "nba2k26", "NBA 2K26|NBA 2K26" },
@@ -420,7 +429,11 @@ namespace FrameForge.Sys
             { "inzoi", "inZOI|inZOI" },
             { "dune awakening", "沙丘：觉醒|Dune: Awakening" },
             { "gray zone warfare", "灰区战争|Gray Zone Warfare" },
-            { "wuchang", "明末：渊虚之羽|WUCHANG: Fallen Feathers" }
+            { "wuchang", "明末：渊虚之羽|WUCHANG: Fallen Feathers" },
+            { "arc raiders", "ARC Raiders|ARC Raiders" },
+            { "arcraiders", "ARC Raiders|ARC Raiders" },
+            { "pioneergame", "ARC Raiders|ARC Raiders" },
+            { "the finals", "总决赛|THE FINALS" }
         };
 
         // P1-4：监控线程与 UI 线程会同时查询，全部换成并发字典，读改写不再互相撕裂。
@@ -473,7 +486,28 @@ namespace FrameForge.Sys
             if (key.Length == 0) return false;
             ConcurrentDictionary<string, string> u = LoadUser();
             if (u.ContainsKey(key)) return true;
-            return Map.ContainsKey(key);
+            string pair;
+            return LookupMapKey(key, out pair);
+        }
+
+        private static bool LookupMapKey(string key, out string pair)
+        {
+            if (Map.TryGetValue(key, out pair)) return true;
+            string[] suffixes = new string[]
+            {
+                "-win64-shipping", "-wingdk-shipping", "-win32-shipping",
+                "-win64-test", "_eac", "_be"
+            };
+            for (int i = 0; i < suffixes.Length; i++)
+            {
+                string suf = suffixes[i];
+                if (!key.EndsWith(suf, StringComparison.OrdinalIgnoreCase)) continue;
+                string stem = key.Substring(0, key.Length - suf.Length);
+                if (stem.Length >= 3 && !IsGeneric(stem) && Map.TryGetValue(stem, out pair))
+                    return true;
+            }
+            pair = null;
+            return false;
         }
 
         /// <summary>路径里是否有内置库认识的游戏目录(鸣潮这类通用 exe 名靠它认)。</summary>
@@ -536,7 +570,7 @@ namespace FrameForge.Sys
             ConcurrentDictionary<string, string> u = LoadUser();
             string pair;
             if (u.TryGetValue(key, out pair)) return LangPair(pair);
-            if (Map.TryGetValue(key, out pair)) return LangPair(pair);
+            if (LookupMapKey(key, out pair)) return LangPair(pair);
             return "";
         }
 
@@ -615,7 +649,7 @@ namespace FrameForge.Sys
                 if (pair.Length > 0) return pair;
             }
 
-            if (Map.TryGetValue(key, out pair))
+            if (LookupMapKey(key, out pair))
             {
                 if (!IsGeneric(key)) cache[key] = pair;
                 return pair;
@@ -718,33 +752,44 @@ namespace FrameForge.Sys
             if (pid <= 0) return "";
 
             CacheEntry hit;
-            if (pidPaths.TryGetValue(pid, out hit) && (DateTime.UtcNow - hit.At).TotalSeconds < PathTtlSec)
+            if (pidPaths.TryGetValue(pid, out hit))
             {
-                // pid 会被复用:启动时刻对得上才说明还是同一个进程。
-                try
+                double age = (DateTime.UtcNow - hit.At).TotalSeconds;
+                // 有启动时刻的按 20s 缓存；反作弊/受保护进程拿不到 StartTime 时缩短为 5s，避免 PID 复用错配。
+                if (hit.Start != 0 && age < PathTtlSec)
                 {
-                    using (Process p = Process.GetProcessById(pid))
-                        if (p.StartTime.ToUniversalTime().Ticks == hit.Start) return hit.Text;
+                    try
+                    {
+                        using (Process p = Process.GetProcessById(pid))
+                            if (p.StartTime.ToUniversalTime().Ticks == hit.Start) return hit.Text;
+                    }
+                    catch { return ""; }
                 }
-                catch { return ""; }
+                else if (hit.Start == 0 && age < 5)
+                {
+                    string quick = Native.ProcessPath(pid);
+                    if (!string.IsNullOrEmpty(quick)) return quick;
+                    return hit.Text;
+                }
                 CacheEntry removed;
                 pidPaths.TryRemove(pid, out removed);
             }
 
-            string path = "";
+            // 必须使用 Native.ProcessPath (PROCESS_QUERY_LIMITED_INFORMATION + QueryFullProcessImageName)，
+            // 不能碰 Process.MainModule (PROCESS_VM_READ)，否则 EAC/BattlEye/ACE/提权游戏全部 Access Denied。
+            string path = Native.ProcessPath(pid);
             long start = 0;
-            try
+            if (path.Length > 0)
             {
-                using (Process p = Process.GetProcessById(pid))
+                try
                 {
-                    start = p.StartTime.ToUniversalTime().Ticks;
-                    path = p.MainModule.FileName;
+                    using (Process p = Process.GetProcessById(pid))
+                        start = p.StartTime.ToUniversalTime().Ticks;
                 }
+                catch { start = 0; }
             }
-            catch { }
 
-            // 只缓存读成功的:权限不足之类的失败下次可能就好了,别把它记成结论。
-            if (path != null && path.Length > 0 && start != 0)
+            if (path.Length > 0)
             {
                 if (pidPaths.Count > 96) PrunePidPaths();
                 var e = new CacheEntry();
@@ -753,7 +798,7 @@ namespace FrameForge.Sys
                 e.At = DateTime.UtcNow;
                 pidPaths[pid] = e;
             }
-            return path == null ? "" : path;
+            return path;
         }
 
         /// <summary>清掉过期的 pid 缓存;进程实在太多时整体丢弃，下次重新读。</summary>
@@ -820,7 +865,7 @@ namespace FrameForge.Sys
                 {
                     try
                     {
-                        string f = ps[i].MainModule.FileName;
+                        string f = Native.ProcessPath(ps[i].Id);
                         if (!string.IsNullOrEmpty(f)) return f;
                     }
                     catch { }
@@ -941,12 +986,19 @@ namespace FrameForge.Sys
         /// </summary>
         public static bool EngineGame(int pid)
         {
+            string proc = Native.ProcessName(pid).ToLowerInvariant();
+            if (proc.EndsWith("-win64-shipping") || proc.EndsWith("-wingdk-shipping")
+                || proc.EndsWith("-win32-shipping"))
+                return true;
+
             string path = ProcessPath(pid);
             if (path.Length == 0) return false;
             string p = path.ToLowerInvariant().Replace('/', '\\');
             if (p.IndexOf("\\engine\\binaries\\") >= 0) return false;
-            if (p.IndexOf("\\binaries\\win64\\") >= 0 || p.IndexOf("\\binaries\\win32\\") >= 0) return true;
-            if (p.IndexOf("-win64-shipping") >= 0 || p.IndexOf("-win32-shipping") >= 0) return true;
+            if (p.IndexOf("\\binaries\\win64\\") >= 0 || p.IndexOf("\\binaries\\win32\\") >= 0
+                || p.IndexOf("\\binaries\\wingdk\\") >= 0) return true;
+            if (p.IndexOf("-win64-shipping") >= 0 || p.IndexOf("-wingdk-shipping") >= 0
+                || p.IndexOf("-win32-shipping") >= 0) return true;
             try
             {
                 string dir = Path.GetDirectoryName(path);
@@ -960,6 +1012,150 @@ namespace FrameForge.Sys
             }
             catch { }
             return false;
+        }
+
+        /// <summary>
+        /// 从可执行文件路径推断游戏安装根目录。
+        /// 兼容「根目录启动器（ARC Raiders\ArcRaiders.exe）」与「深层子目录二进制（ARC Raiders\PioneerGame\Binaries\Win64\...）」
+        /// 统一归并到同一游戏根目录，同时严格阻止回退到盘符根、Program Files、Desktop、steamapps\common 等公共目录。
+        /// </summary>
+        public static string InferGameRoot(string exePath)
+        {
+            if (string.IsNullOrEmpty(exePath)) return "";
+            string dir;
+            try
+            {
+                dir = Path.GetDirectoryName(exePath.Trim().Replace('/', '\\'));
+            }
+            catch { return ""; }
+            if (string.IsNullOrEmpty(dir)) return "";
+            dir = dir.TrimEnd('\\');
+            if (dir.Length <= 2) return "";
+
+            string lowFull = dir.ToLowerInvariant();
+            bool hasBinaries = lowFull.IndexOf("\\binaries", StringComparison.Ordinal) >= 0;
+
+            string cur = dir;
+            bool skippedEngine = false;
+            for (int i = 0; i < 6 && !string.IsNullOrEmpty(cur); i++)
+            {
+                string name = Path.GetFileName(cur);
+                if (string.IsNullOrEmpty(name) || IsContainerDir(cur)) return "";
+                if (IsEngineSubdir(name))
+                {
+                    skippedEngine = true;
+                    string parent = Path.GetDirectoryName(cur);
+                    if (string.IsNullOrEmpty(parent) || IsContainerDir(parent))
+                    {
+                        // 如果再往上就是公共容器目录（例如 D:\Games\bin\game.exe），留在这里而不是丢掉或放进 Games。
+                        return IsEngineSubdir(name) ? "" : cur;
+                    }
+                    cur = parent.TrimEnd('\\');
+                    continue;
+                }
+                // UE 项目典型结构：<GameRoot>\<ProjectName>\Binaries\Win64\*.exe。
+                // 当从 Binaries\Win64 回退到 <ProjectName> 且其父目录不是公共目录时，再退一层拿到 <GameRoot>。
+                if (hasBinaries && skippedEngine)
+                {
+                    string parent = Path.GetDirectoryName(cur);
+                    if (!string.IsNullOrEmpty(parent))
+                    {
+                        parent = parent.TrimEnd('\\');
+                        if (parent.Length > 2 && !IsContainerDir(parent) && !IsUserRootDir(parent))
+                            return parent;
+                    }
+                }
+                if (IsUserRootDir(cur)) return "";
+                return cur;
+            }
+            return "";
+        }
+
+        private static bool IsEngineSubdir(string name)
+        {
+            switch ((name ?? "").ToLowerInvariant())
+            {
+                case "win64":
+                case "win32":
+                case "wingdk":
+                case "x64":
+                case "x86":
+                case "win_x64":
+                case "amd64":
+                case "binaries":
+                case "binariesx64":
+                case "bin":
+                case "bin64":
+                case "bin32":
+                case "retail":
+                case "shipping":
+                case "release":
+                case "engine":
+                case "launch":
+                case "launcher":
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private static bool IsContainerDir(string dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return true;
+            string clean = dir.TrimEnd('\\');
+            if (clean.Length <= 2 && clean.EndsWith(":", StringComparison.Ordinal)) return true;
+            string name = (Path.GetFileName(clean) ?? "").ToLowerInvariant();
+            switch (name)
+            {
+                case "windows":
+                case "system32":
+                case "syswow64":
+                case "program files":
+                case "program files (x86)":
+                case "programdata":
+                case "users":
+                case "desktop":
+                case "downloads":
+                case "documents":
+                case "appdata":
+                case "local":
+                case "locallow":
+                case "roaming":
+                case "steamapps":
+                case "common":
+                case "steamlibrary":
+                case "steam":
+                case "epic games":
+                case "gog games":
+                case "gog galaxy":
+                case "xboxgames":
+                case "wegame":
+                case "games":
+                case "riot games":
+                case "ubisoft game launcher":
+                case "electronic arts":
+                case "ea games":
+                case "origin games":
+                case "battle.net":
+                case "mihoyo":
+                case "temp":
+                case "tmp":
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private static bool IsUserRootDir(string dir)
+        {
+            try
+            {
+                string parent = Path.GetDirectoryName(dir.TrimEnd('\\'));
+                if (string.IsNullOrEmpty(parent)) return false;
+                string pName = Path.GetFileName(parent.TrimEnd('\\')) ?? "";
+                return string.Equals(pName, "users", StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
         }
 
         /// <summary>Java 版我的世界:进程名是 javaw,只能靠窗口标题判断。</summary>

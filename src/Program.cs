@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Collections.Generic;
 using System.Globalization;
@@ -73,7 +73,7 @@ namespace FrameForge
                 // 手动锁定/排除名单要在启动采样前就生效,否则第一轮扫描还会误判。
                 FrameForge.Sys.Monitor.SetManualTargets(st.BoostPin, st.BlockNames());
                 // 「我的游戏」里的程序直接按游戏处理,启动时先灌进去。
-                FrameForge.Sys.Monitor.SetMyGames(st.MyGameNames());
+                FrameForge.Sys.Monitor.SetMyGames(st.MyGameList());
 
                 // 上次加速如果没来得及还原(崩溃/强杀),这里把注册表和电源计划拨回去。
                 try { BoostJournal.RecoverStale(); }
@@ -1279,6 +1279,79 @@ namespace FrameForge
                 }
             }
             catch (Exception ex) { check("profile roundtrip & composite fallback", false, ex.Message); }
+
+            // ---- v1.7.2: 游戏识别(EAC/UE 游戏、我的游戏) ----
+            try
+            {
+                string arcExe = @"D:\SteamLibrary\steamapps\common\ARC Raiders\PioneerGame\Binaries\Win64\PioneerGame-Win64-Shipping.exe";
+                string t1 = GameDb.DisplayName("", arcExe);
+                string t2 = GameDb.DisplayName("", @"C:\Temp\PioneerGame-Win64-Shipping.exe");
+                bool titleOk = t1.Length > 0 && t2.Length > 0
+                    && t1.IndexOf("Win64", StringComparison.OrdinalIgnoreCase) < 0
+                    && t2.IndexOf("Win64", StringComparison.OrdinalIgnoreCase) < 0;
+                check("game title: ARC Raiders (UE shipping exe)", titleOk, t1 + " | " + t2);
+
+                string root = GameDb.InferGameRoot(arcExe);
+                bool rootOk = string.Equals(root, @"D:\SteamLibrary\steamapps\common\ARC Raiders", StringComparison.OrdinalIgnoreCase);
+                string rootBad1 = GameDb.InferGameRoot(@"C:\Windows\notepad.exe");
+                string rootBad2 = GameDb.InferGameRoot(@"C:\Program Files\app.exe");
+                bool noEscape = string.IsNullOrEmpty(rootBad1) && string.IsNullOrEmpty(rootBad2);
+                check("game root inference", rootOk && noEscape,
+                    "root=" + root + " bad1=" + rootBad1 + " bad2=" + rootBad2);
+
+                var mine = new InstalledGame();
+                mine.Name = "ARC Raiders";
+                mine.ExePath = @"D:\SteamLibrary\steamapps\common\ARC Raiders\ArcRaiders.exe";
+                mine.Source = "manual";
+                var launcher = new InstalledGame();
+                launcher.Name = "StartLauncher";
+                launcher.ExePath = @"E:\Games\Foo\StartLauncher.exe";
+                launcher.Source = "manual";
+                Sys.Monitor.SetMyGames(new InstalledGame[] { mine, launcher });
+                bool k1 = Sys.Monitor.IsKnownGame(0, "pioneergame-win64-shipping",
+                    @"D:\SteamLibrary\steamapps\common\ARC Raiders\PioneerGame\Binaries\Win64\PioneerGame-Win64-Shipping.exe");
+                bool k2 = !Sys.Monitor.IsKnownGame(0, "easyanticheat_eos", @"D:\SteamLibrary\steamapps\common\ARC Raiders\EasyAntiCheat\EasyAntiCheat_EOS.exe");
+                bool k3 = Sys.Monitor.IsKnownGame(0, "startlauncher", @"E:\Games\Foo\StartLauncher.exe");
+                check("my games: install-dir & manual entries recognised", k1 && k2 && k3,
+                    "shipping=" + k1 + " eac-excluded=" + k2 + " manualLauncher=" + k3);
+                Sys.Monitor.SetMyGames(new InstalledGame[0]);
+            }
+            catch (Exception ex) { check("game detection v1.7.2", false, ex.Message); }
+
+            // ---- v1.7.2: 调色台 ----
+            try
+            {
+                bool rt = true;
+                Random rnd = new Random(172);
+                for (int i = 0; i < 200; i++)
+                {
+                    System.Drawing.Color c = System.Drawing.Color.FromArgb(rnd.Next(256), rnd.Next(256), rnd.Next(256));
+                    float h, s, v;
+                    UI.OverlayColorDialog.RgbToHsv(c, out h, out s, out v);
+                    System.Drawing.Color b = UI.OverlayColorDialog.HsvToRgb(h, s, v);
+                    if (Math.Abs(b.R - c.R) > 1 || Math.Abs(b.G - c.G) > 1 || Math.Abs(b.B - c.B) > 1) { rt = false; break; }
+                }
+                check("color studio HSV roundtrip", rt, "");
+
+                var cst = new Settings();
+                string beforeFps = cst.OvFps;
+                string beforeTheme = cst.OverlayTheme;
+                int liveCalls = 0;
+                using (var dlg = new UI.OverlayColorDialog(cst, delegate { liveCalls++; }))
+                {
+                    dlg.Show(); System.Windows.Forms.Application.DoEvents();
+                    using (var bmp = new System.Drawing.Bitmap(dlg.Width, dlg.Height))
+                    {
+                        dlg.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, dlg.Width, dlg.Height));
+                        string outDir = Environment.GetEnvironmentVariable("FF_SHOT_DIR");
+                        if (!string.IsNullOrEmpty(outDir) && Directory.Exists(outDir))
+                            bmp.Save(Path.Combine(outDir, "colorstudio.png"), System.Drawing.Imaging.ImageFormat.Png);
+                    }
+                }
+                check("color studio renders & leaves settings untouched", cst.OvFps == beforeFps && cst.OverlayTheme == beforeTheme,
+                    "live=" + liveCalls);
+            }
+            catch (Exception ex) { check("color studio", false, ex.Message); }
 
             sb.AppendLine();
             sb.AppendLine(fail == 0

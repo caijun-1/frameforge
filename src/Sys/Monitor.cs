@@ -94,6 +94,12 @@ namespace FrameForge.Sys
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static readonly HashSet<string> knownGames =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // 手动添加的 exe 名不做 IsUtilityName 拦截；安装目录树用于匹配启动器与 *-Win64-Shipping 不同名的问题。
+        private static readonly HashSet<string> manualKnownGames =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly List<string> knownGameDirs = new List<string>();
+        private static readonly Dictionary<string, string> myGameDirsByName =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private static readonly object manualLock = new object();
 
         /// <summary>同步「锁定游戏」与「不是游戏」两个名单,进程名大小写不敏感、可带 .exe。</summary>
@@ -115,31 +121,133 @@ namespace FrameForge.Sys
             }
         }
 
-        /// <summary>同步「我的游戏」名单:扫描和手动添加的游戏都按游戏处理,不再靠启发式猜。</summary>
-        public static void SetMyGames(string[] names)
+        /// <summary>同步「我的游戏」名单（含 exe 路径与来源）:同时索引进程名与安全游戏目录，彻底解决启动器与本体 exe 不一致的问题。</summary>
+        public static void SetMyGames(InstalledGame[] games)
         {
             lock (manualLock)
             {
                 knownGames.Clear();
-                if (names != null)
+                manualKnownGames.Clear();
+                knownGameDirs.Clear();
+                myGameDirsByName.Clear();
+                if (games == null) return;
+
+                var dirSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < games.Length; i++)
                 {
-                    for (int i = 0; i < names.Length; i++)
+                    InstalledGame g = games[i];
+                    if (g == null) continue;
+                    bool manual = string.Equals(g.Source, "manual", StringComparison.OrdinalIgnoreCase);
+                    string n = CleanProcName(g.ProcName);
+                    if (n.Length == 0 && !string.IsNullOrEmpty(g.ExePath))
                     {
-                        string n = CleanProcName(names[i]);
-                        if (n.Length == 0) continue;
-                        // 「我的游戏」来自扫描,历史上可能混进壁纸引擎、跑分工具之类;
-                        // 同步时按同一套非游戏规则再筛一遍,避免它们让自动识别永远当成游戏。
-                        if (IsNonGameName(n) || IsUtilityName(n)) continue;
-                        knownGames.Add(n);
+                        try { n = CleanProcName(System.IO.Path.GetFileNameWithoutExtension(g.ExePath)); }
+                        catch { n = ""; }
+                    }
+
+                    if (n.Length > 0 && !string.Equals(n, "frameforge", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (manual)
+                        {
+                            manualKnownGames.Add(n);
+                            knownGames.Add(n);
+                        }
+                        else if (!IsNonGameName(n) && !IsUtilityName(n))
+                        {
+                            knownGames.Add(n);
+                        }
+                    }
+
+                    if (!string.IsNullOrEmpty(g.ExePath))
+                    {
+                        string root = GameDb.InferGameRoot(g.ExePath);
+                        string prefix = NormalizeDirPrefix(root);
+                        if (prefix.Length > 0)
+                        {
+                            if (dirSet.Add(prefix)) knownGameDirs.Add(prefix);
+                            if (n.Length > 0) myGameDirsByName[n] = prefix;
+                        }
                     }
                 }
             }
         }
 
+        /// <summary>同步「我的游戏」名单（仅进程名兼容重载）。</summary>
+        public static void SetMyGames(string[] names)
+        {
+            if (names == null || names.Length == 0)
+            {
+                SetMyGames(new InstalledGame[0]);
+                return;
+            }
+            var arr = new InstalledGame[names.Length];
+            for (int i = 0; i < names.Length; i++)
+            {
+                arr[i] = new InstalledGame { Name = names[i], ExePath = (names[i] ?? "") + ".exe", Source = "reg" };
+            }
+            SetMyGames(arr);
+        }
+
+        private static string NormalizeDirPrefix(string dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return "";
+            string s = dir.Trim().Replace('/', '\\').TrimEnd('\\').ToLowerInvariant();
+            if (s.Length <= 2) return "";
+            return s + "\\";
+        }
+
+        private static bool IsHelperBinaryName(string lowerName)
+        {
+            if (string.IsNullOrEmpty(lowerName)) return false;
+            return lowerName.IndexOf("crashreport", StringComparison.Ordinal) >= 0
+                || lowerName.IndexOf("crashhandler", StringComparison.Ordinal) >= 0
+                || lowerName.IndexOf("crashpad", StringComparison.Ordinal) >= 0
+                || lowerName.IndexOf("ue4prereq", StringComparison.Ordinal) >= 0
+                || lowerName.IndexOf("ueprereq", StringComparison.Ordinal) >= 0
+                || lowerName.IndexOf("vcredist", StringComparison.Ordinal) >= 0
+                || lowerName.IndexOf("vc_redist", StringComparison.Ordinal) >= 0
+                || lowerName.IndexOf("dxsetup", StringComparison.Ordinal) >= 0
+                || lowerName.IndexOf("webhelper", StringComparison.Ordinal) >= 0
+                || lowerName.StartsWith("unins", StringComparison.Ordinal);
+        }
+
+        /// <summary>判断是否命中「我的游戏」名单（支持直接进程名匹配与游戏安装根目录树匹配）。</summary>
+        public static bool IsKnownGame(int pid, string procName, string procPath)
+        {
+            string n = CleanProcName(procName);
+            if (string.Equals(n, "frameforge", StringComparison.OrdinalIgnoreCase)) return false;
+            if (IsBlockedName(n)) return false;
+            if (n.Length > 0 && ProcessGuardList.IsAntiCheat(n)) return false;
+
+            string path = procPath ?? "";
+            if (path.Length == 0 && pid > 0) path = Native.ProcessPath(pid);
+            if (path.Length > 0 && ProcessGuardList.IsAntiCheatPath(path)) return false;
+
+            lock (manualLock)
+            {
+                if (n.Length > 0 && manualKnownGames.Contains(n)) return true;
+                if (n.Length > 0 && knownGames.Contains(n)) return true;
+
+                if (path.Length > 0 && knownGameDirs.Count > 0)
+                {
+                    if (n.Length > 0 && (IsHelperBinaryName(n) || IsUtilityName(n)
+                        || string.Equals(n, "start_protected_game", StringComparison.OrdinalIgnoreCase)
+                        || IsNonGameName(n)))
+                        return false;
+                    string low = path.Replace('/', '\\').ToLowerInvariant();
+                    for (int i = 0; i < knownGameDirs.Count; i++)
+                    {
+                        if (low.StartsWith(knownGameDirs[i], StringComparison.Ordinal))
+                            return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         private static bool IsKnownGameName(string name)
         {
-            if (string.IsNullOrEmpty(name)) return false;
-            lock (manualLock) return knownGames.Contains(name);
+            return IsKnownGame(-1, name, "");
         }
 
         private static string CleanProcName(string name)
@@ -153,6 +261,27 @@ namespace FrameForge.Sys
         {
             if (string.IsNullOrEmpty(name)) return false;
             lock (manualLock) return pinnedGame.Length > 0 && pinnedGame == name.ToLowerInvariant();
+        }
+
+        private static bool IsPinnedMatch(int pid, string name, string procPath)
+        {
+            string n = CleanProcName(name);
+            string pinDir = "";
+            lock (manualLock)
+            {
+                if (pinnedGame.Length == 0) return false;
+                if (n.Length > 0 && pinnedGame == n) return true;
+                myGameDirsByName.TryGetValue(pinnedGame, out pinDir);
+            }
+            if (string.IsNullOrEmpty(pinDir)) return false;
+            if (n.Length > 0 && (ProcessGuardList.IsAntiCheat(n) || IsHelperBinaryName(n)
+                || IsUtilityName(n) || IsNonGameName(n)
+                || string.Equals(n, "start_protected_game", StringComparison.OrdinalIgnoreCase)))
+                return false;
+            string path = procPath ?? "";
+            if (path.Length == 0 && pid > 0) path = Native.ProcessPath(pid);
+            if (path.Length == 0 || ProcessGuardList.IsAntiCheatPath(path)) return false;
+            return path.Replace('/', '\\').ToLowerInvariant().StartsWith(pinDir, StringComparison.Ordinal);
         }
 
         private static bool IsBlockedName(string name)
@@ -407,6 +536,7 @@ namespace FrameForge.Sys
                 lastScan = now;
                 PruneConfirmed();
                 FindBestGameWindow(out gamePid, out gameHwnd);
+                if (gamePid <= 0) FindKnownRunningProcess(out gamePid, out gameHwnd);
             }
             else if (fgPid > 4 && fgPid != lastForegroundPid)
             {
@@ -672,36 +802,37 @@ namespace FrameForge.Sys
             int cloaked;
             if (Native.DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked != 0) return false;
 
-            // 这一条是误检的主要开关:桌宠、虚拟键盘、加速器/叠加层、截图取色层
-            // 几乎都会用分层、穿透、工具窗口或不激活样式。
             int ex = Native.GetWindowLong(h, Native.GWL_EXSTYLE);
-            const int bad = Native.WS_EX_TOOLWINDOW | Native.WS_EX_LAYERED
-                | Native.WS_EX_TRANSPARENT | Native.WS_EX_NOACTIVATE;
-            if ((ex & bad) != 0) return false;
-            // 有属主的是对话框/弹窗,不是游戏本体。
-            if (Native.GetWindow(h, (uint)Native.GW_OWNER) != IntPtr.Zero) return false;
+            const int hardBad = Native.WS_EX_TOOLWINDOW | Native.WS_EX_TRANSPARENT | Native.WS_EX_NOACTIVATE;
+            if ((ex & hardBad) != 0) return false;
 
             Native.RECT r;
             if (!WindowBounds(h, out r)) return false;
             int w = r.Right - r.Left;
             int ht = r.Bottom - r.Top;
-            if (w < 320 || ht < 240) return false;
-
-            Rectangle b = Screen.FromHandle(h).Bounds;
-            // 至少要占显示器的 8%:过小的悬浮窗、桌面小工具直接排除。
-            if ((long)w * ht < (long)b.Width * b.Height * 8 / 100) return false;
+            if (w < 160 || ht < 120) return false;
 
             string name = Native.ProcessName(p);
             // 用户点过「不是游戏」的进程直接淘汰,连手动锁定都救不回来。
             if (IsBlockedName(name)) return false;
-            // 手动锁定的游戏不再看名字/标题特征:冷门游戏、改名版、模拟器外壳
-            // 正是靠这一条保证能识别出来。
-            bool pinned = IsPinnedName(name);
-            bool known = IsKnownGameName(name);
+
+            string procPath = Native.ProcessPath(p);
+            bool pinned = IsPinnedMatch(p, name, procPath);
+            bool known = IsKnownGame(p, name, procPath);
             string cls = WindowClass(h);
             string title = WindowTitle(h);
+            bool gameClass = IsGameClass(cls);
+            Rectangle b = Screen.FromHandle(h).Bounds;
+
             if (!pinned && !known)
             {
+                if (w < 320 || ht < 240) return false;
+                if ((long)w * ht < (long)b.Width * b.Height * 8 / 100) return false;
+                if (Native.GetWindow(h, (uint)Native.GW_OWNER) != IntPtr.Zero) return false;
+                // 部分 DX12/UE5 无边框窗口会带 WS_EX_LAYERED，仅对明确游戏窗口类或铺满大半屏的窗口放行。
+                bool allowLayered = gameClass || (w >= b.Width * 85 / 100 && ht >= b.Height * 85 / 100);
+                if ((ex & Native.WS_EX_LAYERED) != 0 && !allowLayered) return false;
+
                 if (IsNonGameName(name)) return false;
                 if (IsNonGameClass(cls)) return false;
                 if (IsUtilityTitle(title)) return false;
@@ -739,12 +870,12 @@ namespace FrameForge.Sys
 
             // 没有任何“身份特征”的窗口不下结论:前台、铺满屏幕只能说明它在用桌面,
             // 说明不了它是游戏。编辑器、下载器、播放器都曾靠这两条混进来。
-            // 未收录且非引擎程序的冷门游戏,只有“全屏 + 高 3D 占用”才算强信号。
-            if (level == 0 && !gameClass && !(wi.Covers && gpu >= 10)) return 0;
+            // 未收录且非引擎程序的冷门游戏,依靠高 GPU 3D 占用 + 较大游戏窗口也可识别。
+            if (level == 0 && !gameClass && !(gpu >= 10 && (wi.Covers || (wi.Width >= 800 && wi.Height >= 500)))) return 0;
 
-            if (level >= 3) score += 70;        // 内置游戏库明确认识
-            else if (level == 2) score += 55;   // 装在游戏平台目录里
-            else if (level == 1) score += 35;   // 只是加载了 Unity/Unreal 引擎
+            if (level >= 3) score += 85;        // 内置游戏库明确认识（窗口化/后台也稳）
+            else if (level == 2) score += 65;   // 装在游戏平台目录里
+            else if (level == 1) score += 45;   // 只是加载了 Unity/Unreal/Godot 等引擎
 
             if (gameClass) score += 30;
             if (wi.Covers) score += 20;
@@ -775,7 +906,83 @@ namespace FrameForge.Sys
         }
 
         /// <summary>
-        /// 解析 PDH GPU Engine 实例名里的 pid,按进程汇总 3D 引擎占用。
+        /// 窗口枚举未命中时的进程级兜底：处理独占全屏 Alt-Tab 最小化或带反作弊隔离壳的已锁定/「我的游戏」进程。
+        /// </summary>
+        private static bool FindKnownRunningProcess(out int pid, out IntPtr hwnd)
+        {
+            pid = -1;
+            hwnd = IntPtr.Zero;
+            bool hasManual;
+            lock (manualLock)
+            {
+                hasManual = pinnedGame.Length > 0 || manualKnownGames.Count > 0
+                    || knownGames.Count > 0 || knownGameDirs.Count > 0;
+            }
+            if (!hasManual) return false;
+
+            Process[] list = null;
+            try { list = Process.GetProcesses(); }
+            catch { return false; }
+            if (list == null) return false;
+
+            int bestPid = -1;
+            IntPtr bestHwnd = IntPtr.Zero;
+            int bestRank = 0;
+            try
+            {
+                for (int i = 0; i < list.Length; i++)
+                {
+                    Process p = list[i];
+                    try
+                    {
+                        if (p.Id <= 4) continue;
+                        string name = p.ProcessName;
+                        if (string.IsNullOrEmpty(name) || IsBlockedName(name)) continue;
+                        string path = Native.ProcessPath(p.Id);
+                        bool pin = IsPinnedMatch(p.Id, name, path);
+                        bool known = !pin && IsKnownGame(p.Id, name, path);
+                        if (!pin && !known) continue;
+
+                        IntPtr wh = p.MainWindowHandle;
+                        if (wh == IntPtr.Zero) wh = FindWindowForPid(p.Id);
+                        double gpu = GpuPid3D(p.Id);
+                        long ws = 0;
+                        try { ws = p.WorkingSet64; } catch { }
+
+                        // 未锁定的「我的游戏」进程必须有主窗口、GPU 3D 负载或足够工作集内存，避免空壳小辅助进程误触发。
+                        if (!pin && wh == IntPtr.Zero && gpu < 1.0 && ws < (60L << 20)) continue;
+
+                        int rank = (pin ? 10000 : 1000)
+                            + (wh != IntPtr.Zero ? 500 : 0)
+                            + (name.IndexOf("-shipping", StringComparison.OrdinalIgnoreCase) >= 0 ? 300 : 0)
+                            + (gpu >= 1.0 ? 200 : 0)
+                            + (int)Math.Min(199, ws >> 24);
+                        if (rank > bestRank)
+                        {
+                            bestRank = rank;
+                            bestPid = p.Id;
+                            bestHwnd = wh;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            finally
+            {
+                for (int i = 0; i < list.Length; i++) { try { list[i].Dispose(); } catch { } }
+            }
+
+            if (bestPid > 0)
+            {
+                pid = bestPid;
+                hwnd = bestHwnd;
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// 解析 PDH GPU Engine 实例名里的 pid,按进程汇总 3D / Graphics / Compute 引擎占用。
         /// 实例名形如 pid_1234_luid_0x00000000_0x0000ABCD_phys_0_eng_0_engtype_3D。
         /// </summary>
         private static void UpdateGpuUsage(string[] names, double[] vals)
@@ -786,7 +993,9 @@ namespace FrameForge.Sys
             {
                 string s = names[i];
                 if (string.IsNullOrEmpty(s)) continue;
-                if (s.IndexOf("engtype_3D", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                if (s.IndexOf("engtype_3D", StringComparison.OrdinalIgnoreCase) < 0
+                    && s.IndexOf("engtype_Graphics", StringComparison.OrdinalIgnoreCase) < 0
+                    && s.IndexOf("engtype_Compute", StringComparison.OrdinalIgnoreCase) < 0) continue;
                 if (!s.StartsWith("pid_", StringComparison.OrdinalIgnoreCase)) continue;
                 int end = s.IndexOf('_', 4);
                 if (end < 0) end = s.Length;
@@ -818,7 +1027,7 @@ namespace FrameForge.Sys
                     int cloaked;
                     if (Native.DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
                     int ex = Native.GetWindowLong(h, Native.GWL_EXSTYLE);
-                    if ((ex & (Native.WS_EX_TOOLWINDOW | Native.WS_EX_LAYERED)) != 0) return true;
+                    if ((ex & (Native.WS_EX_TOOLWINDOW | Native.WS_EX_TRANSPARENT | Native.WS_EX_NOACTIVATE)) != 0) return true;
 
                     Native.RECT r;
                     if (!Native.GetWindowRect(h, out r)) return true;
@@ -1448,7 +1657,13 @@ namespace FrameForge.Sys
             string c = cls.ToLowerInvariant();
             return c == "unrealwindow" || c == "unitywndclass" || c == "valve001"
                 || c == "cryengine" || c == "glfw30" || c == "sdl_app"
-                || c.StartsWith("riotwindowclass") || c.StartsWith("godot");
+                || c == "grcwindow" || c == "grcwindow64" || c == "frostbite"
+                || c == "via_window" || c == "reengine" || c == "snowdrop"
+                || c == "anvil" || c == "direct3dwindowclass" || c == "d3d11" || c == "d3d12"
+                || c == "vulkan" || c == "ogre" || c == "bgfx" || c == "iw8" || c == "iw9"
+                || c == "creationengine" || c == "idtech" || c == "decima" || c == "northlight"
+                || c.StartsWith("riotwindowclass") || c.StartsWith("godot")
+                || c.StartsWith("redengine") || c.StartsWith("monogame");
         }
 
         private static double Clamp(double v, double lo, double hi)

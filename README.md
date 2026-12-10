@@ -13,12 +13,12 @@
   <img src="https://img.shields.io/badge/.NET%20Framework-4.8-512BD4" alt=".NET Framework 4.8">
   <img src="https://img.shields.io/badge/size-7%20MB-brightgreen" alt="size 7 MB">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
-  <img src="https://img.shields.io/badge/version-1.7.1.1-orange" alt="1.7.1.1">
+  <img src="https://img.shields.io/badge/version-1.7.2-orange" alt="1.7.2">
 </p>
 
-<p align="center"><a href="https://github.com/caijun-1/frameforge/releases/latest">下载最新版 (v1.7.1.1)</a> · <a href="https://caijun-1.github.io/frameforge/">项目主页</a> · <a href="#为什么选择-frameforge">对比优势</a> · <a href="README.en.md">English</a></p>
+<p align="center"><a href="https://github.com/caijun-1/frameforge/releases/latest">下载最新版 (v1.7.2)</a> · <a href="https://caijun-1.github.io/frameforge/">项目主页</a> · <a href="#为什么选择-frameforge">对比优势</a> · <a href="README.en.md">English</a></p>
 
-<p align="center"><img src="docs/social-preview.zh-CN.png" width="840" alt="FrameForge v1.7.1.1"></p>
+<p align="center"><img src="docs/social-preview.zh-CN.png" width="840" alt="FrameForge v1.7.2"></p>
 
 ---
 
@@ -308,6 +308,15 @@ frameforge/
 - 仅支持 Windows；Linux / macOS 不在计划内。
 
 ## 更新日志
+
+### v1.7.2
+
+> 游戏识别与调色台重做版本：带反作弊的游戏（如 ARC Raiders）和「我的游戏」里手动添加的游戏现在都能稳定识别；叠加层调色界面按软件风格重做，改色实时预览。
+
+- **识别修复**：进程路径改用最小权限查询，EAC / BattlEye / 管理员运行的游戏不再漏检；补充 UE 引擎 -Win64-Shipping 进程名归一。
+- **我的游戏**：添加 exe 后整个安装目录下的进程都会被识别，立即保存，手动条目不再被工具软件规则误删；已知游戏不再被分层/被拥有窗口规则拒绝，找不到窗口时按进程兜底。
+- **调色台**：深浅色统一风格，一键预设、画面预览、色盘 + HEX + 常用色，改色即时生效，取消完整回滚。
+- 升级说明：覆盖 `FrameForge.exe` 即可升级，旧配置与战绩历史自动兼容。
 
 ### v1.7.1.1
 

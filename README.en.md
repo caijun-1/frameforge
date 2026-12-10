@@ -13,17 +13,17 @@ One-Click Reversible Boost · PresentMon / RTSS Modern HUD · Hardware Screen Fi
   <img src="https://img.shields.io/badge/.NET%20Framework-4.8-512BD4" alt=".NET Framework 4.8">
   <img src="https://img.shields.io/badge/size-7%20MB-brightgreen" alt="size 7 MB">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
-  <img src="https://img.shields.io/badge/version-1.7.1.1-orange" alt="1.7.1.1">
+  <img src="https://img.shields.io/badge/version-1.7.2-orange" alt="1.7.2">
 </p>
 
 <p align="center">
-  <a href="https://github.com/caijun-1/frameforge/releases/latest">Download Latest (v1.7.1.1)</a> ·
+  <a href="https://github.com/caijun-1/frameforge/releases/latest">Download Latest (v1.7.2)</a> ·
   <a href="https://caijun-1.github.io/frameforge/">Website</a> ·
   <a href="#why-frameforge">Why FrameForge</a> ·
   <a href="README.md">简体中文</a>
 </p>
 
-<p align="center"><img src="docs/social-preview.png" width="840" alt="FrameForge v1.7.1.1"></p>
+<p align="center"><img src="docs/social-preview.png" width="840" alt="FrameForge v1.7.2"></p>
 
 ---
 
@@ -114,6 +114,15 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ---
 
 ## Recent Changelog
+
+### v1.7.2
+
+> Game detection and colour studio release: anti-cheat games (such as ARC Raiders) and games added to My Games are now detected reliably, and the overlay colour editor is rebuilt in the app's style with live preview.
+
+- **Detection fixes**: Process paths use a minimal-rights query so EAC / BattlEye / elevated games are no longer missed; UE `-Win64-Shipping` process names are normalised.
+- **My Games**: After adding an exe, every process under its install folder is recognised and the entry is saved immediately; manual entries are no longer dropped by the utility filter; known games are no longer rejected by layered/owned window rules and fall back to process-level detection.
+- **Colour studio**: Dark/light parity, one-click presets, live preview, picker with HEX and quick colours; changes apply instantly and Cancel rolls back.
+- Upgrade notes: Replace `FrameForge.exe` to upgrade. Existing settings and history remain compatible.
 
 ### v1.7.1.1
 

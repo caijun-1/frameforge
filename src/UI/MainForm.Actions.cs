@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Text;
@@ -423,7 +423,7 @@ namespace FrameForge.UI
         /// <summary>「我的游戏」名单变化(扫描/手动添加/移除)后同步识别器。</summary>
         public void SyncGameLibrary()
         {
-            FrameForge.Sys.Monitor.SetMyGames(St.MyGameNames());
+            FrameForge.Sys.Monitor.SetMyGames(St.MyGameList());
             SyncManualTargets();
         }
 
