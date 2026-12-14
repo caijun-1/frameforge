@@ -309,7 +309,8 @@ namespace FrameForge.Sys
 
         private static string MacKeyFile()
         {
-            string dir = Path.Combine(
+            // Self-tests exercise key creation without touching the machine's live journal key.
+            string dir = Settings.SelfTestDir ?? Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "FrameForge");
             return Path.Combine(dir, "journal.key");
         }
@@ -762,7 +763,8 @@ namespace FrameForge.Sys
             bool owned = false;
             try
             {
-                try { m = new Mutex(false, RecoveryMutexName); }
+                // A test transaction must never hold up recovery in a running game.
+                try { m = Settings.SelfTestDir == null ? new Mutex(false, RecoveryMutexName) : new Mutex(false); }
                 catch (Exception ex) { Log.Write("recovery mutex: " + ex.Message); }
                 if (m != null)
                 {

@@ -10,8 +10,20 @@ namespace FrameForge
     /// <summary>用户设置:纯文本 ini,便于手改、备份与逐行排查。</summary>
     public class Settings
     {
-        public static readonly string Dir = Path.Combine(
+        private static readonly string userDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FrameForge");
+
+        // Only --selftest opts in, before any service starts. Never accept a path from the CLI.
+        internal static string SelfTestDir { get; private set; }
+        public static string Dir { get { return SelfTestDir ?? userDir; } }
+
+        internal static string BeginSelfTest()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "FrameForge.Selftest." + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            SelfTestDir = dir;
+            return dir;
+        }
 
         public static string FilePath { get { return Path.Combine(Dir, "settings.ini"); } }
 

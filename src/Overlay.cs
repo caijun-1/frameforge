@@ -235,7 +235,45 @@ namespace FrameForge
         private Rectangle lastWa = Rectangle.Empty;
         // 上次画上去的内容。数值没变就不重画:UpdateLayeredWindow 每次都会让 DWM
         // 重新合成一层,游戏里叠加层本来就在和游戏抢合成,能少一次是一次。
-        private string lastKey = "";
+        private readonly UploadedFrame lastFrame = new UploadedFrame();
+
+        // 自定义配色每次解析都会生成独立的色板。比较生效的 ARGB，而非固定的
+        // "custom" 主题名、对象地址或用户输入的大小写。预设共用只读实例。
+        private sealed class UploadedFrame
+        {
+            private string key;
+            private OverlaySkin palette;
+
+            public bool Matches(string next, OverlaySkin skin)
+            {
+                if (key != next) return false;
+                if (palette == skin) return true; // 同一套预设，或都是不使用色板的提示
+                return palette != null && skin != null
+                    && palette.Accent.ToArgb() == skin.Accent.ToArgb()
+                    && palette.Fps.ToArgb() == skin.Fps.ToArgb()
+                    && palette.Low.ToArgb() == skin.Low.ToArgb()
+                    && palette.Frame.ToArgb() == skin.Frame.ToArgb()
+                    && palette.Label.ToArgb() == skin.Label.ToArgb()
+                    && palette.Ambient.ToArgb() == skin.Ambient.ToArgb()
+                    && palette.Value.ToArgb() == skin.Value.ToArgb()
+                    && palette.Warn.ToArgb() == skin.Warn.ToArgb()
+                    && palette.Hot.ToArgb() == skin.Hot.ToArgb();
+            }
+
+            public void Clear()
+            {
+                key = null;
+                palette = null;
+            }
+
+            public void Record(string next, OverlaySkin skin, bool uploaded)
+            {
+                // 分层窗口上传失败不能吞掉下一次相同内容的重试。
+                if (!uploaded) { Clear(); return; }
+                key = next;
+                palette = skin;
+            }
+        }
 
         // 字体池：同时供实机和设置页预览复用，避免每帧 new Font 泄漏 GDI+ 句柄。
         private static readonly object FontLock = new object();
@@ -305,7 +343,7 @@ namespace FrameForge
         public void Start()
         {
             wanted = true;
-            if (!Visible) { upFrom = DateTime.Now; lastKey = ""; Show(); }
+            if (!Visible) { upFrom = DateTime.Now; lastFrame.Clear(); Show(); }
             ApplyInputMode();
             Render();
             timer.Start();
@@ -370,7 +408,7 @@ namespace FrameForge
             toastAccent = accent.A > 0 ? accent : OverlayPalette.FromSettings(st).Accent;
             toastUntil = DateTime.UtcNow.AddMilliseconds(dur);
             toastActive = true;
-            lastKey = "";
+            lastFrame.Clear();
 
             if (!Visible)
             {
@@ -635,7 +673,7 @@ namespace FrameForge
                     if (DateTime.UtcNow >= toastUntil)
                     {
                         toastActive = false;
-                        lastKey = "";
+                        lastFrame.Clear();
                         ApplyInputMode();
                         if (!wanted)
                         {
@@ -672,16 +710,16 @@ namespace FrameForge
                 if (st.RtssOsd && Rtss.Running)
                 {
                     Rtss.Push(rows.Count > 0 ? RtssText(st, rows, skin) : "");
-                    lastKey = "";
+                    lastFrame.Clear();
                     if (Visible) Hide();
                     return;
                 }
 
-                if (!hasData) { lastKey = ""; if (Visible) Hide(); return; }
+                if (!hasData) { lastFrame.Clear(); if (Visible) Hide(); return; }
 
                 if (wanted && !Visible)
                 {
-                    lastKey = "";
+                    lastFrame.Clear();
                     try { Show(); }
                     catch { }
                 }
@@ -691,7 +729,7 @@ namespace FrameForge
                 TrimFontPool();
 
                 Rectangle wa = TargetBounds();
-                if (wa != lastWa) { lastWa = wa; lastKey = ""; }
+                if (wa != lastWa) { lastWa = wa; lastFrame.Clear(); }
 
                 string key = style + "|" + st.OverlayScale.ToString("0.00", CultureInfo.InvariantCulture)
                            + "|" + k.ToString("0.00", CultureInfo.InvariantCulture)
@@ -701,16 +739,18 @@ namespace FrameForge
                            + "|" + (st.OverlayLocked ? "L" : "U")
                            + "|" + st.OverlayTempWarn.ToString(CultureInfo.InvariantCulture)
                            + "|" + st.OverlayTempHot.ToString(CultureInfo.InvariantCulture)
+                           // 同一整数温度读数可能跨过告警阈值，例如 69.9 与 70.0。
+                           + "|" + (st.ShowGpuTemp ? skin.Temp(last.GpuTemp, st.OverlayTempWarn, st.OverlayTempHot).ToArgb().ToString(CultureInfo.InvariantCulture) : "")
                            + "|" + (st.ShowFrameGraph ? "G" : "")
                            + "|" + (style == "v" && st.ShowFrameGraph ? GraphKey(graphBuf, graphCount).ToString(CultureInfo.InvariantCulture) : "")
                            + "|" + (style == "mini" ? ((st.ShowFps ? "F" : "") + (st.ShowLow ? "L" : "") + (st.ShowGpuTemp ? "T" : "")) : "")
                            + "|" + RowsKey(rows);
-                if (key == lastKey)
+                if (lastFrame.Matches(key, skin))
                 {
                     if (!moving) KeepTopmost();
                     return;
                 }
-                lastKey = key;
+                lastFrame.Clear();
 
                 if (probeBmp == null)
                 {
@@ -741,7 +781,7 @@ namespace FrameForge
                         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                         DrawHud(g, st, rows, skin, layout, 0f, 0f, k, fps, low, last.GpuTemp, !st.OverlayLocked, graphBuf, graphCount, graphAvgMs);
                     }
-                    Blit(bmp, w, h);
+                    lastFrame.Record(key, skin, Blit(bmp, w, h));
                 }
             }
             catch (Exception ex)
@@ -758,18 +798,18 @@ namespace FrameForge
         {
             TrimFontPool();
             Rectangle wa = TargetBounds();
-            if (wa != lastWa) { lastWa = wa; lastKey = ""; }
+            if (wa != lastWa) { lastWa = wa; lastFrame.Clear(); }
 
             string key = "toast|" + toastTitle + "|" + toastDetail
                        + "|" + toastAccent.ToArgb().ToString(CultureInfo.InvariantCulture)
                        + "|" + k.ToString("0.00", CultureInfo.InvariantCulture)
                        + "|" + st.OverlayCorner;
-            if (key == lastKey)
+            if (lastFrame.Matches(key, null))
             {
                 KeepTopmost();
                 return;
             }
-            lastKey = key;
+            lastFrame.Clear();
 
             if (probeBmp == null)
             {
@@ -841,7 +881,7 @@ namespace FrameForge
                             ShadowString(g, toastDetail, df, db, padL, padY + ts.Height + gap, k, true);
                     }
                 }
-                Blit(bmp, w, h);
+                lastFrame.Record(key, null, Blit(bmp, w, h));
             }
         }
 
@@ -1865,8 +1905,53 @@ namespace FrameForge
                 PaintPreview(g, st, new Rectangle(0, 0, 420, 240), true);
             }
 
-            note = "5 themes, 3 backdrops, 3 styles, rtss balanced";
+            if (!SelfTestUploads(out note)) return false;
+            note = OverlayPalette.ThemeKeys.Length + " themes, 3 backdrops, 3 styles, rtss balanced, 8 live colors + retry";
             return true;
+        }
+
+        // 固定全部文字和布局，不创建窗口、不碰 RTSS 共享内存，模拟上传结果。
+        private static bool SelfTestUploads(out string note)
+        {
+            var st = new Settings { OverlayTheme = "custom", ShowFps = true };
+            var cache = new UploadedFrame();
+            const string key = "custom|FPS:144";
+            var original = OverlayPalette.FromSettings(st);
+            cache.Record(key, original, true);
+            note = "unchanged custom palette was not deduplicated";
+            st.OvFps = st.OvFps.ToLowerInvariant();
+            if (!cache.Matches(key, OverlayPalette.FromSettings(st))) return false;
+            Action[] edits = {
+                delegate { st.OvFps = "#012345"; }, delegate { st.OvLow = "#012345"; },
+                delegate { st.OvFrame = "#012345"; }, delegate { st.OvLabel = "#012345"; },
+                delegate { st.OvAmbient = "#012345"; }, delegate { st.OvValue = "#012345"; },
+                delegate { st.OvWarn = "#012345"; }, delegate { st.OvHot = "#012345"; }
+            };
+            for (int i = 0; i < edits.Length; i++)
+            {
+                edits[i]();
+                var changed = OverlayPalette.FromSettings(st);
+                note = "missed live color or failed retry at role " + i;
+                if (cache.Matches(key, changed)) return false;
+                cache.Record(key, changed, false);
+                if (cache.Matches(key, changed)) return false;
+                cache.Record(key, changed, true);
+                if (!cache.Matches(key, OverlayPalette.FromSettings(st))) return false;
+            }
+            note = "palette rollback or text change was ignored";
+            if (cache.Matches(key, original) || cache.Matches("custom|FPS:145", OverlayPalette.FromSettings(st))) return false;
+            var skin = OverlayPalette.FromSettings(st);
+            var now = DateTime.Now;
+            var rows = BuildRows(st, skin, new SysSample(), 144, 112, 86, 6.9, now, now);
+            note = "RTSS did not receive live color";
+            if (!RtssText(st, rows, skin).Contains("<C=FF012345>144<C>")) return false;
+            note = "toast upload cache mismatch";
+            cache.Record("toast", null, false);
+            if (cache.Matches("toast", null)) return false;
+            cache.Record("toast", null, true);
+            if (!cache.Matches("toast", null)) return false;
+            cache.Clear();
+            return !cache.Matches("toast", null);
         }
 
         private static bool TagsBalanced(string text)
@@ -1970,18 +2055,18 @@ namespace FrameForge
         }
 
         /// <summary>把 GDI+ 绘制的 32bpp 位图预乘 alpha 后交给 UpdateLayeredWindow。</summary>
-        private void Blit(Bitmap bmp, int w, int h)
+        private bool Blit(Bitmap bmp, int w, int h)
         {
-            if (bmp == null || w <= 0 || h <= 0) return;
+            if (bmp == null || w <= 0 || h <= 0) return false;
 
             if (memDc == IntPtr.Zero || bmpW != w || bmpH != h)
             {
                 ReleaseDib();
                 IntPtr screen = Native.GetDC(IntPtr.Zero);
-                if (screen == IntPtr.Zero) return;
+                if (screen == IntPtr.Zero) return false;
                 memDc = Native.CreateCompatibleDC(screen);
                 Native.ReleaseDC(IntPtr.Zero, screen);
-                if (memDc == IntPtr.Zero) return;
+                if (memDc == IntPtr.Zero) return false;
 
                 var header = new Native.BITMAPINFOHEADER();
                 header.biSize = (uint)Marshal.SizeOf(typeof(Native.BITMAPINFOHEADER));
@@ -1994,13 +2079,19 @@ namespace FrameForge
                 if (dib == IntPtr.Zero || dibBits == IntPtr.Zero)
                 {
                     ReleaseDib();
-                    return;
+                    return false;
                 }
                 oldObj = Native.SelectObject(memDc, dib);
+                if (oldObj == IntPtr.Zero || oldObj == new IntPtr(-1))
+                {
+                    oldObj = IntPtr.Zero;
+                    ReleaseDib();
+                    return false;
+                }
                 bmpW = w; bmpH = h;
             }
 
-            if (dibBits == IntPtr.Zero) return;
+            if (dibBits == IntPtr.Zero) return false;
             BitmapData data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
             try { Premultiply(data.Scan0, dibBits, w * h); }
             finally { bmp.UnlockBits(data); }
@@ -2013,10 +2104,7 @@ namespace FrameForge
             blend.BlendFlags = 0;
             blend.SourceConstantAlpha = 255;
             blend.AlphaFormat = Native.AC_SRC_ALPHA;
-            if (!Native.UpdateLayeredWindow(Handle, IntPtr.Zero, ref dst, ref size, memDc, ref src, 0, ref blend, Native.ULW_ALPHA))
-            {
-                return;
-            }
+            return Native.UpdateLayeredWindow(Handle, IntPtr.Zero, ref dst, ref size, memDc, ref src, 0, ref blend, Native.ULW_ALPHA);
         }
 
         /// <summary>UpdateLayeredWindow 的 AC_SRC_ALPHA 要求颜色分量已按 alpha 预乘。</summary>

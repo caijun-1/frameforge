@@ -266,6 +266,46 @@ namespace FrameForge
         /// <summary>无界面自检:写日志到 %TEMP%\frameforge_selftest.log,全部通过返回 0。</summary>
         private static int SelfTest()
         {
+            string dir = null;
+            try
+            {
+                // Capture only the installed executable path before isolating the stores;
+                // signature verification below is read-only and never launches PresentMon.
+                string presentMonPath = FpsEngine.ExePath;
+                dir = Settings.BeginSelfTest();
+                // Fail closed before any write if data stores stop using the isolated directory.
+                foreach (string file in new[] { Settings.FilePath, ProfileStore.FilePath, SessionStore.FilePath,
+                    BoostJournal.FilePath, BoostJournal.FilePathFor(OwnerKind.REALTIME), Log.FilePath })
+                {
+                    if (!string.Equals(Path.GetDirectoryName(file), dir, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException("self-test store outside sandbox");
+                }
+                return RunSelfTest(presentMonPath);
+            }
+            catch (Exception ex)
+            {
+                try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "frameforge_selftest.log"),
+                    "FAIL  self-test isolation or runner: " + ex.Message + Environment.NewLine, new UTF8Encoding(false)); }
+                catch { }
+                return 1;
+            }
+            finally
+            {
+                // This directory is created here and used only for the lifetime of this CLI process.
+                if (dir != null)
+                {
+                    try
+                    {
+                        foreach (string file in Directory.GetFiles(dir)) File.Delete(file);
+                        Directory.Delete(dir, false);
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        private static int RunSelfTest(string presentMonPath)
+        {
             var sb = new StringBuilder();
             int fail = 0;
 
@@ -287,6 +327,8 @@ namespace FrameForge
             sb.AppendLine("FrameForge self test  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
             sb.AppendLine("os: " + Environment.OSVersion.VersionString + "  x64=" + Environment.Is64BitProcess);
             sb.AppendLine("admin: " + MemEngine.IsAdmin);
+            check("self-test isolation", Settings.SelfTestDir != null,
+                "temporary settings, profiles, sessions, logs, journals and test key");
             sb.AppendLine();
 
             // 1. 内存采样
@@ -442,7 +484,7 @@ namespace FrameForge
             // 8.2 配置/会话文件的原子写往返:先写临时文件再替换,写到一半断电也只丢这次改动
             try
             {
-                string p = Path.Combine(Path.GetTempPath(), "frameforge_selftest_atomic.ini");
+                string p = Path.Combine(Settings.Dir, "frameforge_selftest_atomic.ini");
                 string tmp = p + ".tmp";
                 try { File.Delete(p); } catch { }
                 try { File.Delete(tmp); } catch { }
@@ -468,13 +510,13 @@ namespace FrameForge
             // 9. 帧率组件
             try
             {
-                bool ok = FpsEngine.Installed;
-                check("presentmon", true, ok ? FpsEngine.ExePath : "not installed, download in Settings");
+                bool ok = File.Exists(presentMonPath);
+                check("presentmon", true, ok ? "installed" : "not installed, download in Settings");
                 // 引擎是以管理员身份拉起来的,签名不对就不能放行;没装时没有可校验的对象。
                 if (!ok) skip("presentmon signature", "engine not installed");
                 else
                 {
-                    bool signed = FpsEngine.SignedByIntel(FpsEngine.ExePath);
+                    bool signed = FpsEngine.SignedByIntel(presentMonPath);
                     check("presentmon signature", signed, signed ? "intel code signing" : "untrusted or modified exe");
                 }
             }
@@ -486,6 +528,28 @@ namespace FrameForge
                 check("fps aggregation 240fps", FpsEngine.SelfTestAggregation(out aggregationNote), aggregationNote);
             }
             catch (Exception ex) { check("fps aggregation 240fps", false, ex.Message); }
+
+            // Isolated fixtures: no live ETW session, game process or display changes.
+            try
+            {
+                string note;
+                check("fps capture lifecycle", FpsEngine.SelfTestLifecycle(out note), note);
+            }
+            catch (Exception ex) { check("fps capture lifecycle", false, ex.Message); }
+
+            try
+            {
+                string note;
+                check("fps swap-chain isolation & low percentiles", FpsSwapChains.SelfTest(out note), note);
+            }
+            catch (Exception ex) { check("fps swap-chain isolation & low percentiles", false, ex.Message); }
+
+            try
+            {
+                string note;
+                check("gamma per-display recovery", GammaRecovery.SelfTest(out note), note);
+            }
+            catch (Exception ex) { check("gamma per-display recovery", false, ex.Message); }
 
             // 10. 叠加层可构造与视觉管线自检
             try
@@ -645,7 +709,7 @@ namespace FrameForge
             }
             catch (Exception ex) { check("boost exclude", false, ex.Message); }
 
-            // 16. SCTL v2 事务日志往返 + checksum + v1 迁移（有真实待还原日志时跳过）
+            // 16. SCTL v2 事务日志往返 + checksum + v1 迁移（独立测试目录）
             try
             {
                 if (BoostJournal.Pending)
@@ -876,7 +940,7 @@ namespace FrameForge
             // 16g. 对账状态机与注册表缺失原值，只操作独立测试键。
             if (!BoostJournal.Pending)
             {
-                const string regPath = "Software\\FrameForge\\SelftestReconcile";
+                string regPath = @"Software\FrameForge.SelftestReconcile." + Guid.NewGuid().ToString("N");
                 var ctx = new ReconcileContext();
                 ctx.IsSameProcess = true;
                 ctx.IsAdmin = true;
@@ -941,7 +1005,7 @@ namespace FrameForge
                     try { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(regPath, false); } catch { }
                 }
             }
-            else check("journal reconcile regression", false, "real boost journal exists");
+            else check("journal reconcile regression", false, "unexpected pending test journal");
 
             // 17. 系统体检(只读)
             try
@@ -1243,40 +1307,29 @@ namespace FrameForge
             // 27. Wave 1 & Wave 2: ProfileStore FilterPreset/OverlayMode roundtrip & composite fallback
             try
             {
-                string pPath = ProfileStore.FilePath;
-                bool hadProfiles = File.Exists(pPath);
-                byte[] origProfiles = hadProfiles ? File.ReadAllBytes(pPath) : null;
-                try
-                {
-                    var ps1 = new ProfileStore();
-                    ps1.Load();
-                    string cKey = ProfileStore.CompositeKey("selftestapp", @"C:\Games\SelftestTitle\bin\selftestapp.exe");
-                    var gp1 = new GameProfile();
-                    gp1.Name = cKey;
-                    gp1.FilterPreset = 5;
-                    gp1.OverlayMode = 1;
-                    ps1.Save(gp1);
+                var ps1 = new ProfileStore();
+                ps1.Load();
+                string cKey = ProfileStore.CompositeKey("selftestapp", @"C:\Games\SelftestTitle\bin\selftestapp.exe");
+                var gp1 = new GameProfile();
+                gp1.Name = cKey;
+                gp1.FilterPreset = 5;
+                gp1.OverlayMode = 1;
+                ps1.Save(gp1);
 
-                    var gp2 = new GameProfile();
-                    gp2.Name = "selftestfallback";
-                    gp2.FilterPreset = 12;
-                    gp2.OverlayMode = 0;
-                    ps1.Save(gp2);
+                var gp2 = new GameProfile();
+                gp2.Name = "selftestfallback";
+                gp2.FilterPreset = 12;
+                gp2.OverlayMode = 0;
+                ps1.Save(gp2);
 
-                    var ps2 = new ProfileStore();
-                    ps2.Load();
-                    GameProfile hitComposite = ps2.Find("selftestapp", @"C:\Games\SelftestTitle\bin\selftestapp.exe", "SelftestTitle");
-                    GameProfile hitFallback = ps2.Find("selftestfallback", @"D:\Other\UniqueDir\selftestfallback.exe", "Other");
-                    bool profOk = hitComposite != null && hitComposite.FilterPreset == 5 && hitComposite.OverlayMode == 1
-                        && hitFallback != null && hitFallback.FilterPreset == 12 && hitFallback.OverlayMode == 0;
-                    check("profile roundtrip & composite fallback", profOk,
-                        "composite=" + cKey + " fallback=" + (hitFallback != null ? hitFallback.Name : "null"));
-                }
-                finally
-                {
-                    if (hadProfiles) File.WriteAllBytes(pPath, origProfiles);
-                    else if (File.Exists(pPath)) try { File.Delete(pPath); } catch { }
-                }
+                var ps2 = new ProfileStore();
+                ps2.Load();
+                GameProfile hitComposite = ps2.Find("selftestapp", @"C:\Games\SelftestTitle\bin\selftestapp.exe", "SelftestTitle");
+                GameProfile hitFallback = ps2.Find("selftestfallback", @"D:\Other\UniqueDir\selftestfallback.exe", "Other");
+                bool profOk = hitComposite != null && hitComposite.FilterPreset == 5 && hitComposite.OverlayMode == 1
+                    && hitFallback != null && hitFallback.FilterPreset == 12 && hitFallback.OverlayMode == 0;
+                check("profile roundtrip & composite fallback", profOk,
+                    "composite=" + cKey + " fallback=" + (hitFallback != null ? hitFallback.Name : "null"));
             }
             catch (Exception ex) { check("profile roundtrip & composite fallback", false, ex.Message); }
 
@@ -1337,9 +1390,22 @@ namespace FrameForge
                 string beforeFps = cst.OvFps;
                 string beforeTheme = cst.OverlayTheme;
                 int liveCalls = 0;
+                using (var surface = new Panel())
                 using (var dlg = new UI.OverlayColorDialog(cst, delegate { liveCalls++; }))
                 {
-                    dlg.Show(); System.Windows.Forms.Application.DoEvents();
+                    // Make the children paintable without showing a top-level window or taking focus.
+                    surface.Size = dlg.Size;
+                    dlg.TopLevel = false;
+                    surface.Controls.Add(dlg);
+                    dlg.Visible = true;
+                    surface.CreateControl();
+                    TextBox editor = null;
+                    Control cancel = null;
+                    foreach (Control child in dlg.Controls)
+                    {
+                        if (child is TextBox) editor = (TextBox)child;
+                        if (child.Text == I18n.T("dialog.cancel")) cancel = child;
+                    }
                     using (var bmp = new System.Drawing.Bitmap(dlg.Width, dlg.Height))
                     {
                         dlg.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, dlg.Width, dlg.Height));
@@ -1347,6 +1413,15 @@ namespace FrameForge
                         if (!string.IsNullOrEmpty(outDir) && Directory.Exists(outDir))
                             bmp.Save(Path.Combine(outDir, "colorstudio.png"), System.Drawing.Imaging.ImageFormat.Png);
                     }
+                    if (editor == null || !editor.Visible || cancel == null || !cancel.Visible)
+                        throw new InvalidOperationException("missing color controls");
+                    editor.Text = "#0842AB";
+                    bool edited = cst.OvFps == "#0842AB" && cst.OverlayTheme == "custom" && liveCalls > 0;
+                    int afterEdit = liveCalls;
+                    typeof(Control).GetMethod("OnClick", BindingFlags.NonPublic | BindingFlags.Instance)
+                        .Invoke(cancel, new object[] { EventArgs.Empty });
+                    check("color studio live edit and cancel", edited && liveCalls > afterEdit,
+                        "HEX change and rollback both requested a refresh");
                 }
                 check("color studio renders & leaves settings untouched", cst.OvFps == beforeFps && cst.OverlayTheme == beforeTheme,
                     "live=" + liveCalls);
@@ -1360,7 +1435,7 @@ namespace FrameForge
 
             string path = Path.Combine(Path.GetTempPath(), "frameforge_selftest.log");
             try { File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false)); }
-            catch { }
+            catch { return 1; }
             Log.Write("selftest: " + (fail == 0 ? "ok" : fail + " failure(s)"));
             return fail == 0 ? 0 : 1;
         }

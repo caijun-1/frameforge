@@ -131,7 +131,7 @@ namespace FrameForge.UI
 
             Mon = new Monitor();
             Fps = new FpsEngine();
-            Ov = new Overlay(St);
+            Ov = new Overlay(St, Fps);
             Boost = new BoostEngine();
             RealBoost = new GlobalBoost();
             Profiles = new ProfileStore();
@@ -584,9 +584,11 @@ namespace FrameForge.UI
             if (s.GamePid > 0) Fps.Track(s.GamePid);
             else Fps.Stop();
 
-            Ov.Feed(s, Fps.Fps, Fps.Low1, Fps.FrameTime);
-            Tracker.Feed(s, Fps.Fps, Fps.Low1);
-            Perf.Feed(Boost != null && Boost.Active, Fps.Fps, Fps.Low1);
+            // 一次取同一代快照，避免换游戏时把两局的 FPS 和 Low 拼在一起。
+            FpsEngine.Readings sample = Fps.Snapshot();
+            Ov.Feed(s, sample.Fps, sample.Low1, sample.Low01, sample.FrameTime);
+            Tracker.Feed(s, sample.Fps, sample.Low1);
+            Perf.Feed(Boost != null && Boost.Active, sample.Fps, sample.Low1);
             UpdateTrayTip(s);
 
             CheckBoostAlive();
@@ -879,7 +881,7 @@ namespace FrameForge.UI
                 try { if (St != null) St.Save(); } catch (Exception ex) { Log.Write("exit settings: " + ex.Message); }
 
                 try { UnregisterHotkeys(); } catch (Exception ex) { Log.Write("exit hotkeys: " + ex.Message); }
-                try { if (Fps != null) { Fps.Stop(); Fps.Dispose(); } } catch (Exception ex) { Log.Write("exit fps: " + ex.Message); }
+                try { if (Fps != null) Fps.Dispose(); } catch (Exception ex) { Log.Write("exit fps: " + ex.Message); }
                 try { if (Mon != null) Mon.Dispose(); } catch (Exception ex) { Log.Write("exit monitor: " + ex.Message); }
                 try { if (Ov != null) { Ov.Stop(); Ov.Dispose(); } } catch (Exception ex) { Log.Write("exit overlay: " + ex.Message); }
                 // boost-core Part A：资源所有权由 SystemResourceArbiter 统一仲裁，

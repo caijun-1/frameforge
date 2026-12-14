@@ -2349,7 +2349,7 @@ namespace FrameForge.Sys
         /// </summary>
         public static bool SelfTestRegistryRoundTrip()
         {
-            const string key = @"Software\FrameForge\Selftest";
+            string key = @"Software\FrameForge.Selftest." + Guid.NewGuid().ToString("N");
             const string name = "probe";
             // 不进 using:Dispose 会触发 Restore,这里只需要注册表这一小块逻辑。
             var engine = new BoostEngine();

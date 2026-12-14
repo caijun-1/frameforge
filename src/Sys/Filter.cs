@@ -1,9 +1,5 @@
 using System;
-using System.Collections.Generic;
 using System.Drawing;
-using System.IO;
-using System.Text;
-using System.Windows.Forms;
 
 namespace FrameForge.Sys
 {
@@ -50,10 +46,7 @@ namespace FrameForge.Sys
 
         // 独占全屏时 DWM 不参与合成,放大镜矩阵完全失效,只剩显卡的 gamma LUT 还能改画面。
         // LUT 只能做逐通道的亮度/对比度/色温,做不了跨通道饱和度,但至少不会"开了没反应"。
-        private static readonly List<IntPtr> gammaDcs = new List<IntPtr>();
-        private static readonly List<ushort[]> gammaSaved = new List<ushort[]>();
-        private static readonly List<string> gammaDevices = new List<string>();
-        private const string GammaMarkerName = "filter_gamma.dat";
+        private static readonly GammaRecovery gamma = GammaRecovery.ForWindows();
         private static bool gammaDirty;
         // 最近一次写进 LUT 的矩阵:游戏切分辨率、驱动自我修复都会把 LUT 冲掉,
         // 需要定期按这份矩阵补写回去(见 RefreshGamma)。
@@ -118,7 +111,7 @@ namespace FrameForge.Sys
             Suspend();
             RestoreGamma();
             NvApi.Release();
-            ReleaseGammaDcs();
+            gamma.ReleaseDisplays();
             probed = false;
             available = false;
         }
@@ -190,8 +183,7 @@ namespace FrameForge.Sys
                 return;
             }
 
-            // 回到普通窗口:先撤销 gamma 和驱动数字振动,否则放大镜和它们会叠在一起,画面被调两次。
-            RestoreGamma();
+            // 放大镜恢复前不提前销毁 LUT 兜底的原始快照。
             NvApi.Restore();
             Init(force);
             if (!active)
@@ -204,7 +196,8 @@ namespace FrameForge.Sys
                 ApplyGamma(m, nv ? 0.0 : 1.0);
                 return;
             }
-            // 放大镜能给出完整矩阵(含饱和度),驱动那边不能再叠一层。
+            // 确认放大镜已就绪后再撤销 LUT；否则重试期间会频繁还原、重新备份。
+            RestoreGamma();
             Apply(m);
         }
 
@@ -221,33 +214,17 @@ namespace FrameForge.Sys
         /// <summary>独占全屏下用显示器 gamma LUT 近似整套调色。</summary>
         private static void ApplyGamma(float[] m, double approximate)
         {
-            EnsureGammaDcs();
-            if (gammaDcs.Count == 0) return;
-
             gammaM = (float[])m.Clone();
             gammaApprox = approximate;
-            if (!gammaDirty) SaveGammaMarker();
-            ushort[] ramp = BuildRamp(m, approximate);
-            bool ok = false;
-            for (int i = 0; i < gammaDcs.Count; i++)
+            if (gamma.Apply(BuildRamp(m, approximate)))
             {
-                try { if (Native.SetDeviceGammaRamp(gammaDcs[i], ramp)) ok = true; }
-                catch { }
-            }
-            if (ok)
-            {
-                // 只在状态从"没写"变"写了"时记一笔,定时补写不该刷日志。
                 if (!gammaDirty) Log.Write("filter gamma lut" + (approximate > 0.01 ? " approx" : ""));
                 gammaDirty = true;
             }
-            else
+            else if ((DateTime.UtcNow - gammaLogAt).TotalSeconds > 30)
             {
-                if (!gammaDirty) DeleteGammaMarker();
-                if ((DateTime.UtcNow - gammaLogAt).TotalSeconds > 30)
-                {
-                    gammaLogAt = DateTime.UtcNow;
-                    Log.Write("SetDeviceGammaRamp failed");
-                }
+                gammaLogAt = DateTime.UtcNow;
+                Log.Write("filter gamma: no backed-up display accepted the ramp");
             }
         }
 
@@ -260,14 +237,7 @@ namespace FrameForge.Sys
             // NVIDIA App / 驱动会在游戏启动、Alt+Tab 时按配置文件重放显示设置,
             // 数字振动也要跟着补写,否则用户会看到饱和度"过一会儿自己没了"。
             NvApi.Reapply();
-            if (!gammaDirty || gammaM == null) return;
-            if (gammaDcs.Count == 0) return;
-            ushort[] ramp = BuildRamp(gammaM, gammaApprox);
-            for (int i = 0; i < gammaDcs.Count; i++)
-            {
-                try { Native.SetDeviceGammaRamp(gammaDcs[i], ramp); }
-                catch { }
-            }
+            if (gammaM != null && gamma.Apply(BuildRamp(gammaM, gammaApprox))) gammaDirty = true;
         }
 
         /// <summary>gamma LUT 是否已被改写(独占全屏或放大镜不可用时的兜底路径)。</summary>
@@ -357,19 +327,13 @@ namespace FrameForge.Sys
             return Math.Min(0.18, (sat - 1.0) * 0.55);
         }
 
-        /// <summary>把显示器 LUT 还原成启动时保存的原样。</summary>
+        /// <summary>停止调色。恢复失败或已离线的原始曲线保留，待重连或下次启动重试。</summary>
         private static void RestoreGamma()
         {
-            if (!gammaDirty) return;
             gammaDirty = false;
             gammaM = null;
             gammaApprox = 0;
-            for (int i = 0; i < gammaDcs.Count && i < gammaSaved.Count; i++)
-            {
-                try { if (gammaSaved[i] != null) Native.SetDeviceGammaRamp(gammaDcs[i], gammaSaved[i]); }
-                catch { }
-            }
-            DeleteGammaMarker();
+            gamma.Restore();
         }
 
         /// <summary>
@@ -404,159 +368,18 @@ namespace FrameForge.Sys
             return ramp;
         }
 
-        private static void EnsureGammaDcs()
-        {
-            if (gammaDcs.Count > 0) return;
-            Screen[] screens;
-            try { screens = Screen.AllScreens; }
-            catch { return; }
-
-            for (int i = 0; i < screens.Length; i++)
-            {
-                IntPtr dc = IntPtr.Zero;
-                try { dc = Native.CreateDC("DISPLAY", screens[i].DeviceName, IntPtr.Zero, IntPtr.Zero); }
-                catch { }
-                if (dc == IntPtr.Zero) continue;
-                var saved = new ushort[3 * 256];
-                bool got = false;
-                try { got = Native.GetDeviceGammaRamp(dc, saved); }
-                catch { }
-                if (!got)
-                {
-                    try { Native.DeleteDC(dc); } catch { }
-                    continue;
-                }
-                gammaDcs.Add(dc);
-                gammaSaved.Add(saved);
-                gammaDevices.Add(screens[i].DeviceName ?? "");
-            }
-            if (gammaDcs.Count > 0) Log.Write("filter gamma dc=" + gammaDcs.Count);
-        }
-
-        private static void ReleaseGammaDcs()
-        {
-            for (int i = 0; i < gammaDcs.Count; i++)
-            {
-                try { Native.DeleteDC(gammaDcs[i]); } catch { }
-            }
-            gammaDcs.Clear();
-            gammaSaved.Clear();
-            gammaDevices.Clear();
-        }
-
-        /// <summary>响应 WM_DISPLAYCHANGE:安全释放旧的 gamma HDC 并重新获取当前显示器句柄。</summary>
+        /// <summary>窗口随后会调用 RefreshGamma；重建句柄不等于重新拍摄原始快照。</summary>
         public static void ReacquireGammaDcs()
         {
-            bool wasDirty = gammaDirty;
-            float[] m = gammaM;
-            double approx = gammaApprox;
-            ReleaseGammaDcs();
-            EnsureGammaDcs();
-            if (!wasDirty || m == null) return;
-            if (gammaDcs.Count == 0)
-            {
-                gammaDirty = false;
-                return;
-            }
-            ushort[] ramp = BuildRamp(m, approx);
-            for (int i = 0; i < gammaDcs.Count; i++)
-            {
-                try { Native.SetDeviceGammaRamp(gammaDcs[i], ramp); }
-                catch { }
-            }
+            gamma.ReleaseDisplays();
+            gammaDirty = false;
+            if (gammaM == null) gamma.Restore();
         }
 
-        /// <summary>启动时检查崩溃遗留的 gamma LUT 备份标记,若存在则还原原值并删除标记。</summary>
+        /// <summary>启动恢复与正常停止使用完全一致的逐屏写回、读回和日志清理规则。</summary>
         public static void RecoverStale()
         {
-            string[] paths = GammaMarkerPaths();
-            for (int p = 0; p < paths.Length; p++)
-            {
-                string path = paths[p];
-                if (!File.Exists(path)) continue;
-                int restored = 0;
-                try
-                {
-                    string[] lines = File.ReadAllLines(path, Encoding.UTF8);
-                    for (int i = 0; i < lines.Length; i++)
-                    {
-                        string line = lines[i];
-                        int eq = line.IndexOf('=');
-                        if (eq <= 0) continue;
-                        string dev = line.Substring(0, eq);
-                        string b64 = line.Substring(eq + 1).Trim();
-                        byte[] raw;
-                        try { raw = Convert.FromBase64String(b64); }
-                        catch { continue; }
-                        if (raw.Length != 3 * 256 * 2) continue;
-                        var ramp = new ushort[3 * 256];
-                        Buffer.BlockCopy(raw, 0, ramp, 0, raw.Length);
-                        IntPtr dc = IntPtr.Zero;
-                        try
-                        {
-                            dc = Native.CreateDC("DISPLAY", dev, IntPtr.Zero, IntPtr.Zero);
-                            if (dc != IntPtr.Zero && Native.SetDeviceGammaRamp(dc, ramp)) restored++;
-                        }
-                        catch { }
-                        finally
-                        {
-                            if (dc != IntPtr.Zero) { try { Native.DeleteDC(dc); } catch { } }
-                        }
-                    }
-                    if (restored > 0) Log.Write("filter gamma stale recovered=" + restored);
-                }
-                catch (Exception ex) { Log.Write("filter gamma recover: " + ex.Message); }
-                try { File.Delete(path); } catch { }
-            }
-        }
-
-        private static string[] GammaMarkerPaths()
-        {
-            string progDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-                "FrameForge");
-            return new string[]
-            {
-                Path.Combine(progDir, GammaMarkerName),
-                Path.Combine(Settings.Dir, GammaMarkerName)
-            };
-        }
-
-        private static void SaveGammaMarker()
-        {
-            if (gammaDevices.Count == 0 || gammaSaved.Count == 0) return;
-            var sb = new StringBuilder();
-            byte[] raw = new byte[3 * 256 * 2];
-            for (int i = 0; i < gammaDevices.Count && i < gammaSaved.Count; i++)
-            {
-                if (string.IsNullOrEmpty(gammaDevices[i]) || gammaSaved[i] == null) continue;
-                Buffer.BlockCopy(gammaSaved[i], 0, raw, 0, raw.Length);
-                sb.Append(gammaDevices[i]).Append('=').Append(Convert.ToBase64String(raw)).Append('\n');
-            }
-            if (sb.Length == 0) return;
-            string content = sb.ToString();
-            string[] paths = GammaMarkerPaths();
-            for (int i = 0; i < paths.Length; i++)
-            {
-                try
-                {
-                    string dir = Path.GetDirectoryName(paths[i]);
-                    if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                    SafeFile.WriteAllText(paths[i], content, new UTF8Encoding(false));
-                    return;
-                }
-                catch { }
-            }
-        }
-
-        private static void DeleteGammaMarker()
-        {
-            string[] paths = GammaMarkerPaths();
-            for (int i = 0; i < paths.Length; i++)
-            {
-                try { if (File.Exists(paths[i])) File.Delete(paths[i]); }
-                catch { }
-            }
+            if (gammaM == null) gamma.Restore();
         }
 
         /// <summary>按设置算出的当前矩阵,供界面预览使用。</summary>

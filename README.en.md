@@ -13,17 +13,17 @@ One-Click Reversible Boost · PresentMon / RTSS Modern HUD · Hardware Screen Fi
   <img src="https://img.shields.io/badge/.NET%20Framework-4.8-512BD4" alt=".NET Framework 4.8">
   <img src="https://img.shields.io/badge/size-7%20MB-brightgreen" alt="size 7 MB">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
-  <img src="https://img.shields.io/badge/version-1.7.2.1-orange" alt="1.7.2.1">
+  <img src="https://img.shields.io/badge/source-1.7.3-orange" alt="Source v1.7.3">
 </p>
 
 <p align="center">
-  <a href="https://github.com/caijun-1/frameforge/releases/latest">Download Latest (v1.7.2.1)</a> ·
+  <a href="https://github.com/caijun-1/frameforge/releases/latest">Download published release</a> ·
   <a href="https://caijun-1.github.io/frameforge/">Website</a> ·
   <a href="#why-frameforge">Why FrameForge</a> ·
   <a href="README.md">简体中文</a>
 </p>
 
-<p align="center"><img src="docs/social-preview.png" width="840" alt="FrameForge v1.7.2.1"></p>
+<p align="center"><img src="docs/social-preview.png" width="840" alt="FrameForge v1.7.3"></p>
 
 ---
 
@@ -114,6 +114,15 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ---
 
 ## Recent Changelog
+
+### v1.7.3
+
+> [Full notes](docs/release-notes/v1.7.3.en.md) · Colour recovery, background capture and primary-surface FPS.
+
+- Save each display's original colour curve until restoration is verified.
+- Start and stop PresentMon in the background without mixing consecutive sessions.
+- Measure the primary swap chain and correct one-second counts and 0.1% Low for short samples.
+- Refresh overlay colours even when readings stay constant. Self-tests no longer write to live game profiles.
 
 ### v1.7.2.1
 

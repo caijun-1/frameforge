@@ -1,6 +1,9 @@
 ﻿# FrameForge build script: compile every source file with the .NET Framework csc.
 # The shipped csc only understands C# 5, so never add /langversion:latest.
 
+# -VersionedOutput: keep a local build next to (not on top of) the installed build.
+param([switch]$VersionedOutput)
+
 $ErrorActionPreference = "Stop"
 
 # $PSScriptRoot 在"按文件执行"时一定有值;通过管道/表达式喂进来时为空,
@@ -40,11 +43,17 @@ foreach ($attr in @("AssemblyVersion", "AssemblyFileVersion")) {
 }
 
 $i18n = Get-Content (Join-Path $root "src\I18n.cs") -Raw -Encoding UTF8
-if ($i18n -notmatch ('"FrameForge ' + [regex]::Escape($ver) + '"')) {
+if ([regex]::Matches($i18n, ('"set\.version"\s*,\s*"FrameForge ' + [regex]::Escape($ver) + '"')).Count -ne 2) {
     throw "src/I18n.cs set.version mismatch: expected FrameForge $ver"
 }
 
 Write-Host ("version: " + $ver)
+
+if ($VersionedOutput) {
+    $outDir = Join-Path $root ("deliverables\v" + $ver)
+    [IO.Directory]::CreateDirectory($outDir) | Out-Null
+    $out = Join-Path $outDir "FrameForge.exe"
+}
 
 $src = @(Get-ChildItem -Path (Join-Path $root "src") -Filter *.cs -Recurse |
          Sort-Object FullName | ForEach-Object { $_.FullName })
@@ -80,3 +89,9 @@ if ($LASTEXITCODE -ne 0) { throw "build failed with exit code $LASTEXITCODE" }
 $f = Get-Item $out
 Write-Host ("done: " + $f.FullName)
 Write-Host ("size: " + [math]::Round($f.Length / 1KB, 1) + " KB")
+
+if ($VersionedOutput) {
+    $sha = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText(($out + ".sha256"), ($sha + "  FrameForge.exe" + [Environment]::NewLine), [Text.Encoding]::ASCII)
+    Write-Host ("local SHA-256: " + $sha)
+}

@@ -644,7 +644,7 @@ namespace FrameForge.UI
                 msg = I18n.T("boost.ready_admin");
                 btn = I18n.T("boost.ready_admin_btn");
             }
-            else if (!FpsEngine.Installed)
+            else if (FpsEngine.InstalledForUi == false)
             {
                 act = "fps";
                 msg = I18n.T("boost.ready_fps");
@@ -2571,7 +2571,13 @@ namespace FrameForge.UI
             if (Host.Fps != null)
             {
                 FpsStatus st = Host.Fps.Status;
-                if (st == FpsStatus.NotInstalled || !FpsEngine.Installed)
+                bool? installed = FpsEngine.InstalledForUi;
+                if (!installed.HasValue)
+                {
+                    fpsStatus.Text = I18n.T("upd.checking");
+                    fpsStatus.ForeColor = Theme.Faint;
+                }
+                else if (!installed.Value)
                 {
                     fpsStatus.Text = I18n.T("set.fps.missing");
                     fpsStatus.ForeColor = Theme.Warn;

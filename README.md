@@ -13,12 +13,12 @@
   <img src="https://img.shields.io/badge/.NET%20Framework-4.8-512BD4" alt=".NET Framework 4.8">
   <img src="https://img.shields.io/badge/size-7%20MB-brightgreen" alt="size 7 MB">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
-  <img src="https://img.shields.io/badge/version-1.7.2.1-orange" alt="1.7.2.1">
+  <img src="https://img.shields.io/badge/source-1.7.3-orange" alt="Source v1.7.3">
 </p>
 
-<p align="center"><a href="https://github.com/caijun-1/frameforge/releases/latest">下载最新版 (v1.7.2.1)</a> · <a href="https://caijun-1.github.io/frameforge/">项目主页</a> · <a href="#为什么选择-frameforge">对比优势</a> · <a href="README.en.md">English</a></p>
+<p align="center"><a href="https://github.com/caijun-1/frameforge/releases/latest">下载已发布版本</a> · <a href="https://caijun-1.github.io/frameforge/">项目主页</a> · <a href="#为什么选择-frameforge">对比优势</a> · <a href="README.en.md">English</a></p>
 
-<p align="center"><img src="docs/social-preview.zh-CN.png" width="840" alt="FrameForge v1.7.2.1"></p>
+<p align="center"><img src="docs/social-preview.zh-CN.png" width="840" alt="FrameForge v1.7.3"></p>
 
 ---
 
@@ -308,6 +308,15 @@ frameforge/
 - 仅支持 Windows；Linux / macOS 不在计划内。
 
 ## 更新日志
+
+### v1.7.3
+
+> [完整说明](docs/release-notes/v1.7.3.md) · 多屏颜色恢复、后台采集与主画面帧率统计。
+
+- 按显示器保存原始颜色曲线，确认还原成功后才清理对应备份。
+- 切换游戏时在后台依次启停 PresentMon，隔离前后两局的数据和清理操作。
+- 按主交换链统计 FPS，修正整秒边界和短样本 0.1% Low。
+- 自定义配色无需等待数值变化就能刷新；自检不再改写现用游戏配置。
 
 ### v1.7.2.1
 

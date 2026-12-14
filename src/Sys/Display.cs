@@ -185,7 +185,7 @@ namespace FrameForge.Sys
         }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        private struct DisplayDevice
+        internal struct DisplayDevice
         {
             public int Size;
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
@@ -209,7 +209,7 @@ namespace FrameForge.Sys
         private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MonitorInfoEx info);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern bool EnumDisplayDevices(string device, uint devNum, ref DisplayDevice dev, uint flags);
+        internal static extern bool EnumDisplayDevices(string device, uint devNum, ref DisplayDevice dev, uint flags);
 
         [DllImport("dxva2.dll", SetLastError = true)]
         private static extern bool GetNumberOfPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, out uint count);
