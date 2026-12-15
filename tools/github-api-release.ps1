@@ -58,11 +58,23 @@ function Check-Release($r) {
     }
 }
 function Read-TagCommit {
-    try { return (Api Get "$api/commits/$Tag").sha }
+    # GitHub's commits endpoint returns 422 for an unknown tag. Probe the exact
+    # tag ref first; only a 404 from that endpoint means no tag exists.
+    try { $ref = Api Get "$api/git/ref/tags/$Tag" }
     catch {
         if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) { return $null }
         throw
     }
+    if ($ref.ref -cne "refs/tags/$Tag" -or $ref.object.sha -notmatch '^[0-9a-fA-F]{40}$') {
+        throw 'Unexpected GitHub tag reference.'
+    }
+    if ($ref.object.type -ceq 'commit') { return $ref.object.sha }
+    if ($ref.object.type -ceq 'tag') {
+        $commit = Api Get "$api/commits/$Tag"
+        if ($commit.sha -notmatch '^[0-9a-fA-F]{40}$') { throw 'Annotated tag did not resolve to a commit.' }
+        return $commit.sha
+    }
+    throw 'GitHub tag does not reference a commit or annotated tag.'
 }
 # Never tag accidentally from today's main after it moves, or publish a tag
 # already linked to another commit. The versioned local metadata is checked separately.
