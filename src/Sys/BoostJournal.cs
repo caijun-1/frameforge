@@ -33,7 +33,11 @@ namespace FrameForge.Sys
         TIMER_RESOLUTION = 5,
         REG_DWORD = 6,
         SUSPEND_PROCESS = 7,
-        MEMORY_TRIM = 8
+        MEMORY_TRIM = 8,
+        POWER_OVERLAY = 9,
+        CPU_SETS = 10,
+        THREAD_CPU = 11,
+        ECO_QOS = 12
     }
 
     public enum ActionStatus
@@ -62,6 +66,7 @@ namespace FrameForge.Sys
         public string Name = "";
         public int SessionId = -1;
         public long StartTime;   // A-5：PID 复用双校验，0 表示未记录
+        public long ThreadStart;
         public int Tid = -1;     // IDEAL_CPU 专用：被引导的主线程 ID
     }
 
@@ -84,6 +89,7 @@ namespace FrameForge.Sys
         public bool CreatedKey;
         public bool RequiresLiveOwner;
         public bool Revertible = true;
+        public bool Attempted = true;  // Legacy records have no separate preparation bit.
         public string AppliedUtc = "";
         public string VerifiedUtc = "";
         public string RevertedUtc = "";
@@ -95,6 +101,7 @@ namespace FrameForge.Sys
     public class JournalHost
     {
         public int AppPid;
+        public long AppStartUtc;
         public int SessionId;
         public string BootId = "";
         public bool IsAdmin;
@@ -123,6 +130,7 @@ namespace FrameForge.Sys
         public ResourceOwnership Res = new ResourceOwnership();
         public readonly List<JournalAction> Actions = new List<JournalAction>();
         public string Checksum = "";
+        internal bool JournalWriteFailed;
     }
 
     public class ReconcileContext
@@ -130,6 +138,8 @@ namespace FrameForge.Sys
         /// <summary>true = 同进程正常还原（BoostEngine.Restore）；false = 看门狗/启动自愈/--restore。</summary>
         public bool IsSameProcess;
         public bool IsAdmin;
+        internal int ExpectedPid;
+        internal long ExpectedStartUtc;
     }
 
     public class ReconcileReport
@@ -138,11 +148,13 @@ namespace FrameForge.Sys
         public int Noop;
         public int Conflict;
         public int Failed;
+        public int Unreadable;
+        public int Deferred;
         /// <summary>未决项（FAILED + CONFLICT_SKIPPED）为 0 才允许删日志。</summary>
-        public bool Clean { get { return Conflict == 0 && Failed == 0; } }
+        public bool Clean { get { return Conflict == 0 && Failed == 0 && Unreadable == 0 && Deferred == 0; } }
     }
 
-    public static class BoostJournal
+    public static partial class BoostJournal
     {
         private const string RecoveryMutexName = "Global\\FrameForge.Recovery";
 
@@ -160,8 +172,7 @@ namespace FrameForge.Sys
         {
             get
             {
-                try { return File.Exists(FilePathFor(OwnerKind.ONE_SHOT)) || File.Exists(FilePathFor(OwnerKind.REALTIME)); }
-                catch { return false; }
+                return JournalPresent(OwnerKind.ONE_SHOT) || JournalPresent(OwnerKind.REALTIME);
             }
         }
 
@@ -189,8 +200,15 @@ namespace FrameForge.Sys
             tx.Host.SessionId = Process.GetCurrentProcess().SessionId;
             tx.Host.BootId = CurrentBootId();
             tx.Host.IsAdmin = MemEngine.IsAdmin;
-            try { tx.Host.ExePath = Process.GetCurrentProcess().MainModule.FileName; }
-            catch { tx.Host.ExePath = ""; }
+            try
+            {
+                using (Process p = Process.GetCurrentProcess())
+                {
+                    tx.Host.AppStartUtc = p.StartTime.ToUniversalTime().Ticks;
+                    tx.Host.ExePath = p.MainModule.FileName;
+                }
+            }
+            catch { }
             tx.Game.Pid = gamePid;
             tx.Game.Name = gameName ?? "";
             tx.Game.SessionId = gameSid;
@@ -205,6 +223,7 @@ namespace FrameForge.Sys
             a.ActionId = tx.Actions.Count.ToString(CultureInfo.InvariantCulture);
             a.Kind = kind;
             a.Target = target;
+            a.Attempted = false;
             a.Old = oldValue ?? "";
             a.New = newValue ?? "";
             tx.Actions.Add(a);
@@ -245,7 +264,7 @@ namespace FrameForge.Sys
               .Append(tx.Host.SessionId.ToString(CultureInfo.InvariantCulture)).Append('|')
               .Append(Sanitize(tx.Host.BootId)).Append('|')
               .Append(tx.Host.IsAdmin ? "1" : "0").Append('|')
-              .Append(Sanitize(tx.Host.ExePath)).Append('\n');
+              .Append(Sanitize(tx.Host.ExePath)).Append('|').Append(tx.Host.AppStartUtc.ToString(CultureInfo.InvariantCulture)).Append('\n');
             sb.Append("game=").Append(tx.Game.Pid.ToString(CultureInfo.InvariantCulture)).Append('|')
               .Append(Sanitize(tx.Game.Name)).Append('|')
               .Append(tx.Game.SessionId.ToString(CultureInfo.InvariantCulture)).Append('\n');
@@ -302,7 +321,6 @@ namespace FrameForge.Sys
 
         private static byte[] macKey;
         private static bool macTried;
-        private static bool macExisted;
         public static bool HasUnverifiedJournal { get; private set; }
         // P1-2：密钥创建/读取必须串行，且用 CreateNew 原子发布，避免并发读到半成品。
         private static readonly object MacGate = new object();
@@ -374,7 +392,7 @@ namespace FrameForge.Sys
                         }
                         catch (Exception ex) { Log.Write("journal key invalid: " + ex.Message); }
                     }
-                    if (k != null) { macExisted = true; macKey = k; return macKey; }
+                    if (k != null) { macKey = k; return macKey; }
 
                     byte[] rnd = new byte[32];
                     using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(rnd);
@@ -399,7 +417,7 @@ namespace FrameForge.Sys
                         k = ReadMacKey(file);
                         if (k == null) Thread.Sleep(30);
                     }
-                    if (k != null) { macExisted = true; macKey = k; return macKey; }
+                    if (k != null) { macKey = k; return macKey; }
                     Log.Write("journal key race: neither created nor readable");
                     macKey = null;
                 }
@@ -422,131 +440,77 @@ namespace FrameForge.Sys
             return diff == 0;
         }
 
-        /// <summary>改动前/确认点/提交点统一原子落盘。</summary>
-        public static void Save(Transaction tx)
-        {
-            if (tx == null) return;
-            try
-            {
-                if (!Directory.Exists(Settings.Dir)) Directory.CreateDirectory(Settings.Dir);
-                SafeFile.WriteAllText(FilePathFor(tx.Owner), Serialize(tx), new UTF8Encoding(false));
-            }
-            catch (Exception ex) { Log.Write("journal save: " + ex.Message); }
-        }
-
-        /// <summary>v1 兼容 + 未知版本/损坏隔离；返回 null 表示不可安全还原。</summary>
-        public static Transaction Load()
-        {
-            return Load(OwnerKind.ONE_SHOT);
-        }
+        public static Transaction Load() { return Load(OwnerKind.ONE_SHOT); }
 
         public static Transaction Load(OwnerKind owner)
         {
-            string path = FilePathFor(owner);
+            JournalReadState ignored;
+            return ReadCurrent(owner, out ignored);
+        }
+
+        // Read failures are not "nothing to recover". Leave the original bytes in place;
+        // a new transaction may not erase the only available evidence.
+        private static Transaction ReadCurrent(OwnerKind owner, out JournalReadState state)
+        {
+            state = JournalReadState.Unreadable;
             try
             {
-                if (!File.Exists(path)) return null;
-                string text = File.ReadAllText(path, Encoding.UTF8);
+                string text;
+                try { text = File.ReadAllText(FilePathFor(owner), Encoding.UTF8); }
+                catch (FileNotFoundException) { state = ArchivedOrMissing(owner); return null; }
+                catch (DirectoryNotFoundException) { state = JournalReadState.Missing; return null; }
+
                 string[] lines = text.Replace("\r\n", "\n").Split('\n');
                 string version = "";
                 for (int i = 0; i < lines.Length; i++)
                 {
-                    if (lines[i].StartsWith("v=", StringComparison.Ordinal))
+                    if (lines[i].StartsWith("v=", StringComparison.Ordinal)) { version = lines[i].Substring(2).Trim(); break; }
+                }
+                Transaction tx;
+                if (version.Length == 0 || version == "1")
+                {
+                    if (owner != OwnerKind.ONE_SHOT) throw new FormatException("legacy journal in wrong slot");
+                    tx = ParseV1(lines);
+                    // Stable identifier so the original legacy record can be compared again inside the lock.
+                    using (SHA256 sha = SHA256.Create())
+                        tx.TxId = Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(text)));
+                }
+                else if (version == "2")
+                {
+                    int sumAt = -1;
+                    for (int i = lines.Length - 1; i >= 0; i--)
                     {
-                        version = lines[i].Substring(2).Trim();
-                        break;
+                        if (lines[i].StartsWith("sum=", StringComparison.Ordinal)) { sumAt = i; break; }
                     }
-                }
-                if (version.Length == 0) return ParseV1(lines);   // §6.1：缺 v 按 v1 容错
-                if (version == "1") return ParseV1(lines);
-                if (version != "2")
-                {
-                    Quarantine(owner, "unknown", "unknown schema v=" + version);
-                    return null;
-                }
-
-                // checksum：对 sum= 行之前的全部内容重新摘要。
-                int sumAt = -1;
-                string sum = "";
-                for (int i = lines.Length - 1; i >= 0; i--)
-                {
-                    if (lines[i].StartsWith("sum=", StringComparison.Ordinal))
-                    {
-                        sumAt = i;
-                        sum = lines[i].Substring(4).Trim();
-                        break;
-                    }
-                }
-                if (sumAt < 0) { Quarantine(owner, "bad", "missing checksum"); return null; }
-                string fnv = sum;
-                string mac = null;
-                int colon = sum.IndexOf(':');
-                if (colon > 0)
-                {
-                    fnv = sum.Substring(0, colon);
-                    mac = sum.Substring(colon + 1);
-                }
-                var body = new StringBuilder();
-                for (int i = 0; i < lines.Length; i++)
-                {
-                    if (i == sumAt) continue;
-                    // Serialize 写出的文本以单个 '\n' 结尾，Split('\n') 会因此在末尾
-                    // 多造一个空串。重建被摘要的 body 时必须跳过它，否则会多算一个
-                    // '\n'，导致 checksum 与 Serialize 时不一致而被误判为损坏。
-                    if (i == lines.Length - 1 && lines[i].Length == 0) continue;
-                    body.Append(lines[i]).Append('\n');
-                }
-                if (!string.Equals(Fnv1a(body.ToString()), fnv, StringComparison.OrdinalIgnoreCase))
-                {
-                    Quarantine(owner, "bad", "checksum mismatch");
-                    return null;
-                }
-
-                // HMAC：密钥文件已存在时,缺失或对不上都视为伪造(防止删掉 mac 降级)。
-                if (mac != null)
-                {
+                    if (sumAt < 0) throw new FormatException("missing checksum");
+                    string sum = lines[sumAt].Substring(4).Trim();
+                    int colon = sum.IndexOf(':');
+                    if (colon <= 0) throw new FormatException("missing journal authentication");
+                    string fnv = sum.Substring(0, colon);
+                    var builder = new StringBuilder();
+                    // Exclude the digest line and trailing empty line exactly as Serialize does.
+                    for (int i = 0; i < lines.Length; i++)
+                        if (i != sumAt && (i != lines.Length - 1 || lines[i].Length != 0))
+                            builder.Append(lines[i]).Append('\n');
+                    string body = builder.ToString();
+                    if (!string.Equals(Fnv1a(body), fnv, StringComparison.OrdinalIgnoreCase))
+                        throw new FormatException("checksum mismatch");
                     byte[] key = MacKey();
-                    if (key != null && !MacEquals(Hmac(key, body.ToString()), mac))
-                    {
-                        // P1-2：本次运行才新建密钥时，旧日志无法验证（换机/清理配置后的合法日志），
-                        // 隔离为 unverified 并写明显告警，不按伪造静默处理。
-                        if (!macExisted)
-                        {
-                            HasUnverifiedJournal = true;
-                            Log.Write("journal mac unverifiable: key created this run, journal predates it");
-                            Quarantine(owner, "unverified", "mac mismatch (key regenerated)");
-                        }
-                        else
-                        {
-                            Quarantine(owner, "bad", "mac mismatch");
-                        }
-                        return null;
-                    }
+                    if (key == null || !MacEquals(Hmac(key, body), sum.Substring(colon + 1)))
+                        throw new FormatException("journal authentication not verified");
+                    tx = ParseV2(lines);
+                    tx.Checksum = fnv;
                 }
-                else
-                {
-                    byte[] key = MacKey();
-                    if (key != null && macExisted)
-                    {
-                        Quarantine(owner, "bad", "missing mac");
-                        return null;
-                    }
-                    if (!macExisted)
-                    {
-                        HasUnverifiedJournal = true;
-                        Log.Write("journal mac missing: key created this run, loading unverified journal by fnv1a");
-                    }
-                }
+                else throw new FormatException("unsupported journal version");
 
-                Transaction tx = ParseV2(lines);
-                if (tx != null) tx.Checksum = fnv;
-                else Quarantine(owner, "bad", "parse failed");
+                if (tx.Owner != owner) throw new FormatException("journal owner does not match slot");
+                state = JournalReadState.Ready;
                 return tx;
             }
             catch (Exception ex)
             {
-                Log.Write("journal load: " + ex.Message);
-                Quarantine(owner, "bad", "exception: " + ex.Message);
+                HasUnverifiedJournal = true;
+                Log.Warn("journal unreadable (" + owner + "), preserved: " + ex.Message);
                 return null;
             }
         }
@@ -583,6 +547,7 @@ namespace FrameForge.Sys
                     tx.Host.BootId = p[2];
                     tx.Host.IsAdmin = p[3] == "1";
                     tx.Host.ExePath = p[4];
+                    if (p.Length > 5) long.TryParse(p[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out tx.Host.AppStartUtc);
                 }
                 else if (line.StartsWith("game=", StringComparison.Ordinal))
                 {
@@ -667,15 +632,11 @@ namespace FrameForge.Sys
             var tx = new Transaction();
             tx.SchemaVersion = 2;
             tx.MigratedFrom = 1;
-            tx.TxId = Guid.NewGuid().ToString("N");
             tx.State = TxState.COMMITTED;
             tx.Owner = OwnerKind.ONE_SHOT;
             tx.CreatedUtc = NowUtc();
             tx.UpdatedUtc = tx.CreatedUtc;
-            tx.Host.AppPid = Process.GetCurrentProcess().Id;
-            tx.Host.SessionId = Process.GetCurrentProcess().SessionId;
-            tx.Host.BootId = CurrentBootId();
-            tx.Host.IsAdmin = MemEngine.IsAdmin;
+            // Legacy files never recorded their host process identity.
 
             for (int i = 0; i < lines.Length; i++)
             {
@@ -698,6 +659,7 @@ namespace FrameForge.Sys
                         JournalAction a = NewAction(tx, ActionKind.POWER_SCHEME, new ProcessGuard(), guid,
                             BoostEngine.SchemeHigh);
                         a.Status = ActionStatus.APPLIED_CONFIRMED;
+                        a.Attempted = true;
                         a.Owner = OwnerKind.ONE_SHOT;
                         a.AppliedUtc = tx.CreatedUtc;
                     }
@@ -706,13 +668,17 @@ namespace FrameForge.Sys
                 {
                     string[] p = line.Substring(4).Split('|');
                     if (p.Length < 4) continue;
+                    int expected;
+                    if (!BoostEngine.JournalDvrExpected(p[0], p[1], out expected))
+                        throw new FormatException("unrecognized legacy registry setting");
                     JournalAction a = NewAction(tx, ActionKind.REG_DWORD, new ProcessGuard(),
-                        Base64Int(Int(p[3])), Base64Int(Int(p[3])));
+                        Base64Int(Int(p[3])), Base64Int(expected));
                     a.Path = p[0];
                     a.Name = p[1];
                     a.Existed = p[2] == "1";
                     a.KindOfValue = ValueKind.DWORD;
                     a.Status = ActionStatus.APPLIED_CONFIRMED;
+                    a.Attempted = true;
                     a.AppliedUtc = tx.CreatedUtc;
                     // v1 没有"写入值"记录：old==new 表示只按 current==new 分支还原到原 DWORD。
                 }
@@ -721,85 +687,45 @@ namespace FrameForge.Sys
             return tx;
         }
 
-        private static void Quarantine(OwnerKind owner, string tag, string reason)
+        /// <summary>Test cleanup is separately guarded and cannot clear any production journal.</summary>
+        internal static void Clear(OwnerKind owner = OwnerKind.ONE_SHOT)
         {
-            string path = FilePathFor(owner);
-            try
-            {
-                if (!File.Exists(path)) return;
-                string ts = DateTime.Now.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
-                string dst = path + "." + tag + "." + ts;
-                if (File.Exists(dst)) File.Delete(dst);
-                File.Move(path, dst);
-                Log.Write("journal quarantined as " + Path.GetFileName(dst) + ": " + reason);
-            }
-            catch (Exception ex) { Log.Write("journal quarantine: " + ex.Message); }
+            if (Settings.SelfTestDir == null) throw new InvalidOperationException("journal fixture cleanup only");
+            File.Delete(FilePathFor(owner));
         }
 
-        public static void Clear()
-        {
-            Clear(OwnerKind.ONE_SHOT);
-        }
-
-        public static void Clear(OwnerKind owner)
-        {
-            string path = FilePathFor(owner);
-            try { if (File.Exists(path)) File.Delete(path); } catch { }
-        }
-
-        // =================================================================
-        //  统一还原核心：Reconcile 三分支对账（§4.3/§4.5）
-        // =================================================================
-
-        /// <summary>
-        /// 所有还原入口（正常退出、启动自愈、看门狗、--restore）共用的唯一核心。
-        /// 命名 Mutex 串行化，避免用户立刻重启时两边并发还原。
-        /// </summary>
         public static ReconcileReport Reconcile(Transaction tx, ReconcileContext ctx)
         {
             var report = new ReconcileReport();
             if (tx == null || ctx == null) return report;
-            Mutex m = null;
-            bool owned = false;
-            try
+            if (!WithJournalLock(delegate
             {
-                // A test transaction must never hold up recovery in a running game.
-                try { m = Settings.SelfTestDir == null ? new Mutex(false, RecoveryMutexName) : new Mutex(false); }
-                catch (Exception ex) { Log.Write("recovery mutex: " + ex.Message); }
-                if (m != null)
-                {
-                    try { owned = m.WaitOne(15000); }
-                    catch (AbandonedMutexException) { owned = true; }
-                    catch (Exception ex) { Log.Write("recovery mutex wait: " + ex.Message); }
-                }
-                if (m == null || !owned)
-                {
-                    // 没拿到跨进程恢复锁就不能安全写系统；保留日志，下次继续。
-                    report.Failed = 1;
-                    Log.Write("reconcile deferred: recovery mutex unavailable");
-                    return report;
-                }
-                DoReconcile(tx, ctx, report);
-            }
-            finally
-            {
-                if (owned && m != null)
-                {
-                    try { m.ReleaseMutex(); } catch { }
-                }
-                if (m != null) { try { m.Dispose(); } catch { } }
-            }
+                JournalReadState state;
+                Transaction current = ReadCurrent(tx.Owner, out state);
+                if (state == JournalReadState.Unreadable) { report.Unreadable++; return false; }
+                if (!SameTransaction(tx, current)) { report.Deferred++; return false; }
+                if (!CanReconcile(current, ctx)) { report.Deferred++; return false; }
+                // Re-read under the same lock used by all writers. Never act on an earlier in-memory copy.
+                DoReconcile(current, ctx, report);
+                return true;
+            }) && report.Clean)
+                report.Failed++;
             return report;
         }
 
         private static void DoReconcile(Transaction tx, ReconcileContext ctx, ReconcileReport report)
         {
-            try { tx.State = TxState.REVERTING; } catch { }
+            if (tx.State == TxState.PREPARED)
+            {
+                if (!ClearCurrent(tx)) report.Failed++;
+                return;
+            }
+            tx.State = TxState.REVERTING;
             // 逆 actionId 还原（后进先出）。
             for (int i = tx.Actions.Count - 1; i >= 0; i--)
             {
                 JournalAction a = tx.Actions[i];
-                if (a.Status == ActionStatus.REVERTED) continue;
+                if (a.Status == ActionStatus.REVERTED || !a.Attempted) continue;
                 try
                 {
                     ReconcileOne(a, tx, ctx, report);
@@ -815,13 +741,13 @@ namespace FrameForge.Sys
             tx.UpdatedUtc = NowUtc();
             if (report.Clean)
             {
-                // 只有未决项为 0 才删日志（修正原 BoostJournal 的无条件 Clear）。
-                Clear(tx.Owner);
+                // The current identifier was verified under the journal lock, which is still held.
+                if (!ClearCurrent(tx)) report.Failed++;
             }
             else
             {
                 // 保留 journal 下次续做：CONFLICT_SKIPPED/FAILED 项下次会被重试。
-                Save(tx);
+                if (!SaveCurrent(tx)) report.Failed++;
                 Log.Write("reconcile incomplete: reverted=" + report.Reverted + " noop=" + report.Noop
                     + " conflict=" + report.Conflict + " failed=" + report.Failed);
             }
@@ -846,17 +772,29 @@ namespace FrameForge.Sys
                 case ActionKind.AFFINITY_MASK:
                     ReconcileAffinity(a, report);
                     return;
+                case ActionKind.THREAD_CPU:
+                    ReconcileThreadCpu(a, report);
+                    return;
+                case ActionKind.ECO_QOS:
+                    ReconcileEco(a, report);
+                    return;
+                case ActionKind.CPU_SETS:
+                    ReconcileCpuSets(a, report);
+                    return;
                 case ActionKind.IRQ_AFFINITY:
                     ReconcileIrq(a, ctx, report);
                     return;
                 case ActionKind.POWER_SCHEME:
                     ReconcilePower(a, tx, ctx, report);
                     return;
+                case ActionKind.POWER_OVERLAY:
+                    ReconcilePowerOverlay(a, report);
+                    return;
                 case ActionKind.TIMER_RESOLUTION:
                     ReconcileTimer(a, ctx, report);
                     return;
                 case ActionKind.REG_DWORD:
-                    ReconcileReg(a, report, tx.MigratedFrom > 0);
+                    ReconcileReg(a, report);
                     return;
                 case ActionKind.SUSPEND_PROCESS:
                     ReconcileSuspend(a, report);
@@ -1000,17 +938,33 @@ namespace FrameForge.Sys
                     bool oldMaskMatches = hadMask ? cur != null && SameBytes(cur, oldMask) : cur == null;
                     if (oldPolicyMatches && oldMaskMatches) { Noop(a, report, "current==old"); return; }
 
-                    // 只有 policy 与 mask 都仍是我们写入的值，才允许覆盖回原值。
-                    if (!hasPolicy || curPolicy != 4 || cur == null || !SameBytes(cur, newMask))
+                    // A crash can happen between the two writes. Compare each value to
+                    // our old/new pair; only a value attributable to this transaction is restored.
+                    bool maskStillOurs = cur != null && SameBytes(cur, newMask);
+                    bool policyStillOurs = hasPolicy && curPolicy == 4;
+                    if ((!oldMaskMatches && !maskStillOurs) || (!oldPolicyMatches && !policyStillOurs))
                     { Conflict(a, report, "IRQ settings changed by other party"); return; }
-                    if (hadMask) k.SetValue("AssignmentSetOverride", oldMask, RegistryValueKind.Binary);
-                    else k.DeleteValue("AssignmentSetOverride", false);
-                    if (hadPolicy && policy >= 0) k.SetValue("DevicePolicy", policy, RegistryValueKind.DWord);
-                    else k.DeleteValue("DevicePolicy", false);
+                    if (!oldMaskMatches)
+                    {
+                        if (hadMask) k.SetValue("AssignmentSetOverride", oldMask, RegistryValueKind.Binary);
+                        else k.DeleteValue("AssignmentSetOverride", false);
+                    }
+                    if (!oldPolicyMatches)
+                    {
+                        if (hadPolicy) k.SetValue("DevicePolicy", policy, RegistryValueKind.DWord);
+                        else k.DeleteValue("DevicePolicy", false);
+                    }
                 }
                 if (a.CreatedKey)
                 {
-                    try { Registry.LocalMachine.DeleteSubKeyTree(a.Path, false); } catch { }
+                    try
+                    {
+                        bool empty;
+                        using (RegistryKey k = Registry.LocalMachine.OpenSubKey(a.Path, false))
+                            empty = k != null && k.ValueCount == 0 && k.SubKeyCount == 0;
+                        if (empty) Registry.LocalMachine.DeleteSubKey(a.Path, false);
+                    }
+                    catch { }
                 }
                 Done(a, report);
             }
@@ -1031,15 +985,17 @@ namespace FrameForge.Sys
             if (live != OwnerKind.NONE)
             { Noop(a, report, "power still held by live owner " + live); return; }
             // 单一恢复权：只有 holder 是自己（或无人持有）时才还原，避免双引擎互覆。
-            if (tx.Res.Power != OwnerKind.NONE && tx.Res.Power != a.Owner)
+            if (ctx.IsSameProcess && tx.Res.Power != OwnerKind.NONE && tx.Res.Power != a.Owner)
             { Noop(a, report, "power held by " + tx.Res.Power); return; }
             string cur = BoostEngine.ActiveSchemeGuid();
             if (cur.Length == 0) { Conflict(a, report, "power scheme unreadable"); return; }
             if (string.Equals(cur, a.Old, StringComparison.OrdinalIgnoreCase))
             { Noop(a, report, "current==old"); return; }
             if (!string.Equals(cur, a.New, StringComparison.OrdinalIgnoreCase))
-            { Conflict(a, report, "power scheme changed by user"); return; }
-            if (!BoostEngine.SetScheme(a.Old))
+            { Noop(a, report, "power scheme changed externally; kept current choice"); return; }
+            Guid original;
+            if (!Guid.TryParse(a.Old, out original) || !BoostEngine.SetScheme(a.Old)
+                || !string.Equals(BoostEngine.ActiveSchemeGuid(), a.Old, StringComparison.OrdinalIgnoreCase))
             { a.Status = ActionStatus.FAILED; a.Note = "SetScheme failed"; report.Failed++; return; }
             Done(a, report);
         }
@@ -1054,54 +1010,38 @@ namespace FrameForge.Sys
             Noop(a, report, "timer already released by arbiter or not applied");
         }
 
-        private static void ReconcileReg(JournalAction a, ReconcileReport report, bool migratedV1)
+        private static void ReconcileReg(JournalAction a, ReconcileReport report)
         {
-            if (a.Path.Length == 0 || a.Name.Length == 0) { Noop(a, report, "no reg target"); return; }
-            try
+            if (a.Path.Length == 0 || a.Name.Length == 0) { Conflict(a, report, "no registry target"); return; }
+            if (Settings.SelfTestDir == null)
             {
-                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(a.Path, true))
-                {
-                    object curObj = k == null ? null : k.GetValue(a.Name, null);
-                    if (curObj == null)
-                    {
-                        // 原值不存在时，"现在也不存在"就是已还原，不能与整数 0 混为一谈。
-                        if (!a.Existed) { Noop(a, report, "missing value matches missing original"); return; }
-                        Conflict(a, report, "original reg value is missing");
-                        return;
-                    }
-
-                    int cur = Convert.ToInt32(curObj, CultureInfo.InvariantCulture);
-                    int oldValue = FromBase64Int(a.Old);
-                    int newValue = FromBase64Int(a.New);
-                    bool legacyV1 = migratedV1 && string.Equals(a.Old, a.New, StringComparison.Ordinal);
-
-                    if (!a.Existed)
-                    {
-                        // old==new==0 也可能是"原值缺失 → 写入 0"，仍应删除新建值。
-                        if (!legacyV1 && cur != newValue) { Conflict(a, report, "reg value changed"); return; }
-                        k.DeleteValue(a.Name, false);
-                        Done(a, report);
-                        return;
-                    }
-
-                    if (cur == oldValue) { Noop(a, report, "current==old"); return; }
-                    // v1 迁移项没有记录"我们写入的值"，old==new；此时 current!=old 即视为我们造成。
-                    if (!legacyV1 && cur != newValue) { Conflict(a, report, "reg value changed"); return; }
-                    k.SetValue(a.Name, oldValue, RegistryValueKind.DWord);
-                }
-                Done(a, report);
+                int expected;
+                if (!BoostEngine.JournalDvrExpected(a.Path, a.Name, out expected) || expected != FromBase64Int(a.New))
+                { Conflict(a, report, "registry action is not a known DVR setting"); return; }
             }
-            catch (Exception ex)
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(a.Path, true))
             {
-                a.Status = ActionStatus.FAILED;
-                a.Note = Sanitize(ex.Message);
-                report.Failed++;
+                object current = k == null ? null : k.GetValue(a.Name, null);
+                RegistryValueKind? kind = current == null ? (RegistryValueKind?)null : k.GetValueKind(a.Name);
+                RestoreDecision choice = CompareDvr(current, kind, a.Existed, FromBase64Int(a.Old), FromBase64Int(a.New));
+                if (choice == RestoreDecision.Already) { Noop(a, report, "current matches original"); return; }
+                if (choice == RestoreDecision.Preserve)
+                {
+                    // A value changed by the user is not ours to restore later.
+                    Noop(a, report, "DVR setting changed externally; kept current value");
+                    return;
+                }
+                if (a.Existed) k.SetValue(a.Name, FromBase64Int(a.Old), RegistryValueKind.DWord);
+                else k.DeleteValue(a.Name, false);
+                Done(a, report);
             }
         }
 
         private static void ReconcileSuspend(JournalAction a, ReconcileReport report)
         {
             // §3.3：不输血游戏存活门控。进程存活且 name 匹配就 resume。
+            if (a.Status == ActionStatus.FAILED)
+            { Noop(a, report, "suspend operation did not succeed"); return; }
             ProcessGuard g = a.Target;
             IntPtr h = OpenGuard(g, Native.PROCESS_SUSPEND_RESUME);
             if (h == IntPtr.Zero) { OpenFailed(a, report); return; }
@@ -1185,7 +1125,13 @@ namespace FrameForge.Sys
                 }
                 catch { return IntPtr.Zero; }
             }
-            return Native.OpenProcess(access, false, g.Pid);
+            IntPtr handle = Native.OpenProcess(access | Native.PROCESS_QUERY_LIMITED_INFORMATION, false, g.Pid);
+            if (handle != IntPtr.Zero && !BoostNativeState.MatchesHandle(handle, g))
+            {
+                Native.CloseHandle(handle);
+                handle = IntPtr.Zero;
+            }
+            return handle;
         }
 
         /// <summary>OpenProcess 失败不能直接等同于进程退出；权限拒绝必须保留日志等待重试。</summary>
@@ -1193,6 +1139,7 @@ namespace FrameForge.Sys
         {
             ProcessGuard g = a.Target;
             bool alive = false;
+            if (g == null || g.Pid <= 0) { Fail(a, report, "missing process identity"); return; }
             try
             {
                 using (Process p = Process.GetProcessById(g.Pid))
@@ -1211,58 +1158,55 @@ namespace FrameForge.Sys
                     }
                 }
             }
-            catch { alive = false; }
+            catch (ArgumentException) { alive = false; }
+            catch { alive = true; }
 
             if (alive && g.StartTime <= 0) Conflict(a, report, "missing start time; cannot verify pid");
             else if (alive) Fail(a, report, "target exists but cannot be opened");
             else Noop(a, report, "target gone or pid reused");
         }
 
-        /// <summary>新事务前按 owner 清理旧凭据；未决日志绝不能被下一份事务覆盖。</summary>
-        public static bool RecoverBeforeNew(OwnerKind owner, bool sameProcess)
+        public static bool RecoverBeforeNew(OwnerKind owner)
         {
-            Transaction tx = Load(owner);
-            if (tx == null) return true;
-            var ctx = new ReconcileContext();
-            ctx.IsSameProcess = sameProcess;
-            ctx.IsAdmin = MemEngine.IsAdmin;
-            ReconcileReport report = Reconcile(tx, ctx);
-            if (report.Clean) return true;
-            Log.Write("new " + owner + " transaction blocked by unresolved journal");
-            return false;
+            JournalReadState state, other;
+            ReadCurrent(owner == OwnerKind.REALTIME ? OwnerKind.ONE_SHOT : OwnerKind.REALTIME, out other);
+            if (other == JournalReadState.Unreadable) return false;
+            Transaction tx = ReadCurrent(owner, out state);
+            if (state == JournalReadState.Missing) return true;
+            if (tx == null) return false;
+            // Current and later processes must not take over a live transaction.
+            var ctx = new ReconcileContext { IsAdmin = MemEngine.IsAdmin };
+            return Reconcile(tx, ctx).Clean;
         }
 
-        /// <summary>启动自愈：有日志就按 v2 核心对账；挂起进程不再受"游戏存活"门控。</summary>
-        public static int RecoverStale()
-        {
-            return RecoverStale(new ReconcileReport());
-        }
+        public static int RecoverStale() { return RecoverStale(new ReconcileReport()); }
+        public static int RecoverStale(ReconcileReport total) { return RecoverStale(total, 0, 0); }
 
-        /// <summary>同上，并把 conflict/failed 累计到调用方的报告里，供 --restore 区分退出码。</summary>
-        public static int RecoverStale(ReconcileReport total)
+        internal static int RecoverStale(ReconcileReport total, int expectedPid, long expectedStartUtc)
         {
             if (total == null) total = new ReconcileReport();
-            if (!Pending) return 0;
-            int reverted = 0;
-            OwnerKind[] owners = new OwnerKind[] { OwnerKind.ONE_SHOT, OwnerKind.REALTIME };
+            OwnerKind[] owners = { OwnerKind.ONE_SHOT, OwnerKind.REALTIME };
+            int count = 0;
             for (int i = 0; i < owners.Length; i++)
             {
-                Transaction tx = Load(owners[i]);
+                JournalReadState state;
+                Transaction tx = ReadCurrent(owners[i], out state);
+                if (state == JournalReadState.Unreadable) { total.Unreadable++; continue; }
                 if (tx == null) continue;
-                var ctx = new ReconcileContext();
-                ctx.IsSameProcess = false;
-                ctx.IsAdmin = MemEngine.IsAdmin;
-                ReconcileReport rep = Reconcile(tx, ctx);
-                reverted += rep.Reverted;
-                total.Reverted += rep.Reverted;
-                total.Noop += rep.Noop;
-                total.Conflict += rep.Conflict;
-                total.Failed += rep.Failed;
-                Log.Write("journal recover " + owners[i] + ": reverted=" + rep.Reverted
-                    + " noop=" + rep.Noop + " conflict=" + rep.Conflict + " failed=" + rep.Failed);
+                var ctx = new ReconcileContext
+                {
+                    IsAdmin = MemEngine.IsAdmin, ExpectedPid = expectedPid, ExpectedStartUtc = expectedStartUtc
+                };
+                ReconcileReport report = Reconcile(tx, ctx);
+                count += report.Reverted;
+                total.Reverted += report.Reverted;
+                total.Noop += report.Noop;
+                total.Conflict += report.Conflict;
+                total.Failed += report.Failed;
+                total.Unreadable += report.Unreadable;
+                total.Deferred += report.Deferred;
             }
-            if (reverted > 0) Log.Write("journal recovered=" + reverted);
-            return reverted;
+            return count;
         }
 
         /// <summary>--restore 命令行入口：与启动自愈共用同一 Reconcile。</summary>
@@ -1287,11 +1231,13 @@ namespace FrameForge.Sys
               .Append(";ck:").Append(a.CreatedKey ? '1' : '0')
               .Append(";live:").Append(a.RequiresLiveOwner ? '1' : '0')
               .Append(";rev:").Append(a.Revertible ? '1' : '0')
+              .Append(";try:").Append(a.Attempted ? '1' : '0')
               .Append(";vk:").Append(a.KindOfValue.ToString())
               .Append(";cl:").Append(a.NewClass.ToString(CultureInfo.InvariantCulture))
               .Append(";ow:").Append(a.Owner.ToString())
               .Append(";st:").Append((a.Target == null ? 0 : a.Target.StartTime).ToString(CultureInfo.InvariantCulture))
-              .Append(";tid:").Append((a.Target == null ? -1 : a.Target.Tid).ToString(CultureInfo.InvariantCulture));
+              .Append(";tid:").Append((a.Target == null ? -1 : a.Target.Tid).ToString(CultureInfo.InvariantCulture))
+              .Append(";ts:").Append((a.Target == null ? 0 : a.Target.ThreadStart).ToString(CultureInfo.InvariantCulture));
             return sb.ToString();
         }
 
@@ -1308,11 +1254,14 @@ namespace FrameForge.Sys
                     case "ck": a.CreatedKey = kv[1] == "1"; break;
                     case "live": a.RequiresLiveOwner = kv[1] == "1"; break;
                     case "rev": a.Revertible = kv[1] == "1"; break;
+                    case "try": a.Attempted = kv[1] == "1"; break;
                     case "vk": a.KindOfValue = (ValueKind)Enum.Parse(typeof(ValueKind), kv[1], true); break;
                     case "cl": a.NewClass = Int(kv[1]); break;
                     case "ow": a.Owner = ParseOwner(kv[1]); break;
                     case "st": if (a.Target != null) a.Target.StartTime = long.Parse(kv[1], CultureInfo.InvariantCulture); break;
                     case "tid": if (a.Target != null) a.Target.Tid = Int(kv[1]); break;
+                    case "ts": if (a.Target != null) long.TryParse(kv[1], NumberStyles.Integer,
+                        CultureInfo.InvariantCulture, out a.Target.ThreadStart); break;
                 }
             }
         }

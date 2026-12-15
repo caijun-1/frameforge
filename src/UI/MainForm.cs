@@ -36,6 +36,7 @@ namespace FrameForge.UI
         private const int WS_MAXIMIZEBOX = 0x00010000;
 
         private readonly bool startMinimized;
+        internal Func<bool> TakeOpenRequest;
 
         private Segmented nav;
         private IconButton btnLang;
@@ -60,7 +61,7 @@ namespace FrameForge.UI
         private Timer captureTimer;
         // 必须留一个强引用,否则预热定时器会被 GC 回收、页面又变回首次切换时才构建。
         private Timer warmTimer;
-        private bool captureGuard;
+        private bool captureGuard, colorsClosing;
         private NotifyIcon tray;
         private Icon appIcon;
         private bool trayHinted;
@@ -75,7 +76,9 @@ namespace FrameForge.UI
         // 最近一个"外部前台程序"。用户在自家窗口里点「锁定/不是游戏」时,
         // 真正想操作的是切回来之前那个程序。
         private string lastOtherFg = "";
-        private bool trimming;
+        private volatile bool trimming;
+        private volatile bool trimShutdown;
+        private int autoTrimQueued;
         private bool downloading;
         private DateTime lastAutoTrim = DateTime.MinValue;
         private DateTime lastPageRefresh = DateTime.MinValue;
@@ -84,6 +87,7 @@ namespace FrameForge.UI
         {
             St = st;
             startMinimized = minimized;
+            St.PersistenceWarning += ScheduleSettingsWarning;
 
             I18n.Lang = st.Language == "en" ? "en" : "zh";
             Theme.Set(st.Dark);
@@ -369,10 +373,10 @@ namespace FrameForge.UI
             menu.AddSubItem(modeMenu, I18n.T("boost.mode.beast"), curMode == "beast", delegate { SelectBoostMode("beast"); });
             menu.AddSubItem(modeMenu, I18n.T("boost.mode.custom"), curMode == "custom", delegate { SelectBoostMode("custom"); });
 
-            bool ovOn = St != null && St.OverlayOn;
+            bool ovOn = EffectiveOverlayOn;
             menu.Add(I18n.T("tray.overlay") + (ovOn ? "  ✓" : ""), delegate { ToggleOverlay(); });
 
-            bool fltOn = St != null && St.FilterMode != 0;
+            bool fltOn = St != null && EffectiveFilterSettings().FilterMode != 0;
             menu.Add(I18n.T("tray.filter") + (fltOn ? "  ✓" : ""), delegate { ToggleFilter(); });
 
             menu.Add(I18n.T("tray.trim"), delegate { RunTrim(); });
@@ -428,14 +432,30 @@ namespace FrameForge.UI
         /// </summary>
         private void CheckCaptureGuard()
         {
-            bool active = false;
-            try { active = Monitor.CaptureActive(); } catch { }
+            if (colorsClosing) return;
+            bool active;
+            try { active = Monitor.CaptureActive(); } catch { return; }
             if (active == captureGuard) return;
             captureGuard = active;
             Log.Write("capture guard: " + (active ? "on" : "off"));
-            // 这里在 UI 线程上跑,任何异常都不能让消息循环断掉。
-            try { ApplyFilter(); } catch (Exception ex) { Log.Write("guard filter: " + ex.Message); }
-            try { SyncOverlay(); } catch (Exception ex) { Log.Write("guard overlay: " + ex.Message); }
+            if (active)
+            {
+                try { if (Ov != null) Ov.SetCaptureSuppressed(true); }
+                catch (Exception ex) { Log.Warn("guard overlay: " + ex.Message); }
+                try { Sys.Filter.SetCaptureSuppressed(true); }
+                catch (Exception ex) { Log.Warn("guard filter: " + ex.Message); }
+            }
+            else
+            {
+                try { Sys.Filter.SetCaptureSuppressed(false); ApplyFilter(); }
+                catch (Exception ex) { Log.Warn("guard filter: " + ex.Message); }
+                try
+                {
+                    SyncOverlay();  // refresh wanted state before native/RTSS output is enabled
+                    if (Ov != null) Ov.SetCaptureSuppressed(false);
+                }
+                catch (Exception ex) { Log.Warn("guard overlay: " + ex.Message); }
+            }
         }
 
         /// <summary>托盘提示跟着检测结果走,收起窗口后也能一眼看到当前在加速哪个游戏。</summary>
@@ -471,6 +491,7 @@ namespace FrameForge.UI
         {
             base.OnShown(e);
             Mon.Start();
+            CheckCaptureGuard(); // suppress before the very first overlay or color write
             ui.Start();
             captureTimer.Start();
             if (setPage != null) setPage.UpdateStatus();
@@ -480,7 +501,13 @@ namespace FrameForge.UI
             // 设置里开着实时加速就随程序启动,最小化到托盘也保持运行。
             try { if (St.RealBoost && RealBoost != null) RealBoost.Start(); }
             catch (Exception ex) { Log.Write("global boost start: " + ex.Message); }
-            if (startMinimized) { HideToTray(false); return; }
+            if (startMinimized)
+            {
+                if (TakeOpenRequest == null || !TakeOpenRequest()) HideToTray(false);
+                else RestoreFromTray();
+                return;
+            }
+            ShowSettingsWarning();
             if (BoostJournal.Pending) Toast(I18n.T("toast.journal.pending"));
             if (!St.AskedElevation && !MemEngine.IsAdmin) AskElevationOnce();
         }
@@ -490,6 +517,12 @@ namespace FrameForge.UI
             base.OnHandleCreated(e);
             RegisterHotkeys();
             ApplyWindowFrame();
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            UnregisterHotkeys();
+            base.OnHandleDestroyed(e);
         }
 
         /// <summary>
@@ -524,12 +557,16 @@ namespace FrameForge.UI
 
         private void OnTick()
         {
+            if (TakeOpenRequest != null && TakeOpenRequest()) RestoreFromTray();
             SysSample s = Mon.Current;
             if (s == null) return;
 
             if (!string.IsNullOrEmpty(s.ForegroundName)
                 && !string.Equals(s.ForegroundName, "frameforge", StringComparison.OrdinalIgnoreCase))
+            {
+                if (lastOtherFgPid != s.ForegroundPid) lastOtherFgPid = s.ForegroundPid;
                 lastOtherFg = s.ForegroundName;
+            }
 
             // 换了游戏或全屏状态变了都要重算:独占全屏走 gamma LUT,窗口/无边框全屏走放大镜,
             // 只跟着 Fullscreen 判断的话,换成一个窗口化游戏会一直停在 LUT 模式。
@@ -541,54 +578,49 @@ namespace FrameForge.UI
                 ApplyFilter();
             }
 
-            // 自动装滤镜可能被放大镜的冷却期挡下(刚卸下 2 秒内不重建 DWM 效果链),
-            // 那样界面状态已经切好、画面却还是原样,而且之后再没有任何事件触发重装。
-            bool wantFilter = St.FilterMode == 2 || (St.FilterMode == 1 && s.Fullscreen);
-            if (wantFilter && !captureGuard && !Sys.Filter.On) ApplyFilter();
-
-            // 只有 LUT / 数字振动在起作用(放大镜不可用或被冷却挡着)时继续尝试补回完整矩阵;
-            // 独占全屏和切分辨率都会把 LUT、驱动显示设置冲回默认值,顺手每 2 秒补写。
-            if (Sys.Filter.GammaActive || Sys.Filter.NvActive)
+            // One bounded maintenance cadence; a pending or failed gamma path is not an
+            // invitation to retry the driver on every 200 ms UI tick.
+            if (!captureGuard && !colorsClosing)
             {
                 DateTime gt = DateTime.UtcNow;
                 if ((gt - gammaAt).TotalSeconds >= 2)
                 {
                     gammaAt = gt;
-                    if (wantFilter && !captureGuard && !Sys.Filter.MagActive && Sys.Filter.Supported)
-                    {
-                        ApplyFilter();
-                    }
-                    else
-                    {
-                        try { Sys.Filter.RefreshGamma(); } catch { }
-                    }
+                    if (Sys.Filter.RetryMagnifier) ApplyFilter();
+                    try { Sys.Filter.RefreshGamma(); } catch { }
                 }
             }
 
             // 独占全屏的交换链绕过 DWM,再置顶的叠加层也会被游戏盖住。
             // 检测到就提示一次(每局一次),把"看不到数据"变成可操作的提示,
             // 而不是让用户以为叠加层坏了。
-            if (s.Fullscreen && St.OverlayOn && s.GamePid > 0 && exclusiveWarnPid != s.GamePid
+            if (s.Fullscreen && EffectiveOverlayOn && s.GamePid > 0 && exclusiveWarnPid != s.GamePid
                 && Monitor.IsExclusiveFullscreen(s.GamePid))
             {
                 exclusiveWarnPid = s.GamePid;
                 Toast(I18n.T("toast.overlay.exclusive"));
             }
-            else if (!s.Fullscreen || !St.OverlayOn)
+            else if (!s.Fullscreen || !EffectiveOverlayOn)
             {
                 exclusiveWarnPid = -1;
             }
 
             // 只要游戏进程还在就保持采集。GameRecent 在切窗口、加载、UAC 弹窗时会短暂变假,
             // 跟着它反复 Stop/Start 会让帧率断流好几秒,赛后记录也会被拆成两段。
-            if (s.GamePid > 0) Fps.Track(s.GamePid);
+            if (s.GamePid > 0) Fps.Track(s.GamePid, s.GamePid == s.ForegroundPid);
             else Fps.Stop();
 
             // 一次取同一代快照，避免换游戏时把两局的 FPS 和 Low 拼在一起。
             FpsEngine.Readings sample = Fps.Snapshot();
-            Ov.Feed(s, sample.Fps, sample.Low1, sample.Low01, sample.FrameTime);
-            Tracker.Feed(s, sample.Fps, sample.Low1);
-            Perf.Feed(Boost != null && Boost.Active, sample.Fps, sample.Low1);
+            bool sameCapture = s.GamePid > 0 && sample.TargetPid == s.GamePid;
+            double fps = sameCapture ? sample.Fps : -1;
+            double low = sameCapture ? sample.Low1 : -1;
+            double low01 = sameCapture ? sample.Low01 : -1;
+            Ov.Feed(s, fps, low, low01, sameCapture ? sample.FrameTime : -1);
+            Tracker.Feed(s, fps, low, low01, sameCapture ? sample.StutterCount : -1, sample.StutterEpoch);
+            bool boostActive = Boost != null && Boost.Active;
+            int comparePid = sameCapture && (!boostActive || Boost.GamePid == s.GamePid) ? s.GamePid : -1;
+            Perf.Feed(comparePid, sample.Generation, boostActive, fps, low);
             UpdateTrayTip(s);
 
             CheckBoostAlive();
@@ -757,18 +789,17 @@ namespace FrameForge.UI
             if (m.Msg == Native.WM_SHOWME) { RestoreFromTray(); return; }
             if (m.Msg == 0x0016 && m.WParam != IntPtr.Zero)   // WM_ENDSESSION
             {
-                // 关机/注销时先撤掉全屏滤镜与背光,否则进程被强杀后桌面会停在滤色状态。
+                colorsClosing = true;
+                try { if (Ov != null) Ov.SetCaptureSuppressed(true); } catch { }
                 try { Sys.Filter.Shutdown(); } catch { }
                 try { Sys.Display.Shutdown(); } catch { }
             }
 
-            if (m.Msg == 0x007E)   // WM_DISPLAYCHANGE
+            if (m.Msg == 0x007E && !colorsClosing)   // WM_DISPLAYCHANGE
             {
-                // FF-038：切分辨率/刷新率或开关 HDR 后，HDR 缓存与 gamma DC 都会失效，
-                // 不重算会出现「滤镜还在，但颜色没变」。
                 try { Sys.Display.RefreshAdvancedColor(); } catch { }
+                try { Sys.Display.InvalidateBrightness(); } catch { }
                 try { Sys.Filter.ReacquireGammaDcs(); } catch { }
-                try { Sys.Filter.RefreshGamma(); } catch { }
                 ApplyFilter(false);
             }
 
@@ -849,12 +880,28 @@ namespace FrameForge.UI
             }
         }
 
+        private bool settingsWarningShown;
+        private void ScheduleSettingsWarning()
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            try { BeginInvoke((MethodInvoker)ShowSettingsWarning); }
+            catch (InvalidOperationException) { }
+        }
+
+        private void ShowSettingsWarning()
+        {
+            if (settingsWarningShown || !Visible || St == null || string.IsNullOrEmpty(St.PersistenceError)) return;
+            settingsWarningShown = true;
+            Toast(I18n.T("settings.readonly"));
+        }
+
         private void RestoreFromTray()
         {
             if (!Visible) Show();
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
             Activate();
             BringToFront();
+            ShowSettingsWarning();
             // 隐藏期间跳过了页面刷新,这里补一次,免得恢复后先看到几秒前的旧数据。
             StateHub.RefreshFromEngines(this);
             RefreshActive();
@@ -862,8 +909,11 @@ namespace FrameForge.UI
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            trimShutdown = true;
             try
             {
+                colorsClosing = true;
+                try { if (Ov != null) Ov.SetCaptureSuppressed(true); } catch { }
                 // 先撤滤镜/背光:这两项是全局系统状态,必须早于任何可能失败或变慢的收尾,
                 // 否则中途抛异常会把桌面留在滤色/低亮度状态。
                 try { Sys.Filter.Shutdown(); } catch (Exception ex) { Log.Write("exit filter: " + ex.Message); }

@@ -13,17 +13,17 @@ One-Click Reversible Boost · PresentMon / RTSS Modern HUD · Hardware Screen Fi
   <img src="https://img.shields.io/badge/.NET%20Framework-4.8-512BD4" alt=".NET Framework 4.8">
   <img src="https://img.shields.io/badge/size-7%20MB-brightgreen" alt="size 7 MB">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
-  <img src="https://img.shields.io/badge/source-1.7.3-orange" alt="Source v1.7.3">
+  <img src="https://img.shields.io/badge/source-1.7.4-orange" alt="Source v1.7.4">
 </p>
 
 <p align="center">
-  <a href="https://github.com/caijun-1/frameforge/releases/latest">Download published release</a> ·
+  <a href="https://github.com/caijun-1/frameforge/releases/latest">Download latest (v1.7.4)</a> ·
   <a href="https://caijun-1.github.io/frameforge/">Website</a> ·
   <a href="#why-frameforge">Why FrameForge</a> ·
   <a href="README.md">简体中文</a>
 </p>
 
-<p align="center"><img src="docs/social-preview.png" width="840" alt="FrameForge v1.7.3"></p>
+<p align="center"><img src="docs/social-preview.png" width="840" alt="FrameForge v1.7.4"></p>
 
 ---
 
@@ -114,6 +114,15 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ---
 
 ## Recent Changelog
+
+### v1.7.4
+
+> [Full notes](docs/release-notes/v1.7.4.en.md) · More reliable FPS reporting and clearer recovery after a crash or failed update.
+
+- Improved PresentMon capture, status, and game-to-game handoff.
+- Check recovery records before boosting and distinguish complete, pending, and unreadable restores.
+- Protect unreadable settings and validate the full version and hash before swapping executables.
+- Improved filter, brightness, RTSS, and background shutdown handling.
 
 ### v1.7.3
 

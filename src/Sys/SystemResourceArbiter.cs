@@ -88,10 +88,6 @@ namespace FrameForge.Sys
         private readonly Slot power = new Slot();
         private readonly Slot timer = new Slot();
 
-        // A-9：内存整理共享节流。两个引擎都经这里登记，避免反复挤压游戏工作集。
-        private static readonly object MemGate = new object();
-        private static DateTime lastMemoryTrimUtc = DateTime.MinValue;
-        private const double MemoryTrimThrottleSeconds = 30.0;
         // P2-1：等待锁外 I/O 的上限，超时视为 Busy 遗留并强制清除。
         private const int BusyWaitMs = 30000;
 
@@ -341,26 +337,6 @@ namespace FrameForge.Sys
                 BoostJournal.Reconcile(tx, ctx);
             }
             catch (Exception ex) { Log.Write("arbiter reconcile: " + ex.Message); }
-        }
-
-        // ---------------- 内存整理共享节流（A-9） ----------------
-
-        /// <summary>距上次任意引擎整理不足阈值时返回 false，调用方应放弃本次整理。</summary>
-        public static bool TryNoteMemoryTrim()
-        {
-            lock (MemGate)
-            {
-                DateTime now = DateTime.UtcNow;
-                if (lastMemoryTrimUtc != DateTime.MinValue
-                    && (now - lastMemoryTrimUtc).TotalSeconds < MemoryTrimThrottleSeconds) return false;
-                lastMemoryTrimUtc = now;
-                return true;
-            }
-        }
-
-        public static DateTime LastMemoryTrimUtc
-        {
-            get { lock (MemGate) { return lastMemoryTrimUtc; } }
         }
 
         // ---------------- 内部辅助 ----------------

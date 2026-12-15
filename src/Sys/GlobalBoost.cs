@@ -81,6 +81,7 @@ namespace FrameForge.Sys
         private static readonly int SelfPid = Process.GetCurrentProcess().Id;
 
         private readonly object gate = new object();
+        private readonly object lifecycle = new object();
         private readonly Dictionary<int, SavedPriority> saved = new Dictionary<int, SavedPriority>();
         private readonly Dictionary<int, SavedPriority> tamed = new Dictionary<int, SavedPriority>();
         private readonly Dictionary<int, long> prevCpuTicks = new Dictionary<int, long>();
@@ -193,10 +194,12 @@ namespace FrameForge.Sys
             }
         }
 
-        public void Start()
+        public void Start() { lock (lifecycle) StartCore(); }
+
+        private void StartCore()
         {
-            lock (gate) { if (active) return; }
-            if (!BoostJournal.RecoverBeforeNew(OwnerKind.REALTIME, true))
+            lock (gate) { if (active) return; degradedReason = ""; }
+            if (!BoostJournal.RecoverBeforeNew(OwnerKind.REALTIME))
             {
                 degradedReason = "pending-recovery";
                 return;
@@ -217,18 +220,32 @@ namespace FrameForge.Sys
             string powerOld = SystemResourceArbiter.Instance.CurrentHolder(ResourceKind.PowerScheme) != OwnerKind.NONE
                 ? SystemResourceArbiter.Instance.CurrentOld(ResourceKind.PowerScheme)
                 : BoostEngine.ActiveSchemeGuid();
-            lock (gate) { EnsureRealtimeTransactionLocked(powerOld); }
+            lock (gate)
+            {
+                string failure;
+                if (!BeginRealtimeLocked(powerOld, out failure))
+                {
+                    active = false;
+                    AddDegraded(failure);
+                    return;
+                }
+            }
 
             // A-8：电源改动进仲裁者的原子 Acquire，消除"记下 prevScheme 后、切换前"的竞态。
             try
             {
-                string captured = BoostEngine.ActiveSchemeGuid();
-                if (captured.Length == 0) AddDegraded("power-unreadable");
+                string captured = "";
+                if (powerOld.Length == 0) AddDegraded("power-unreadable");
                 else
                 {
                     AcquireResult ar = SystemResourceArbiter.Instance.Acquire(this, ResourceKind.PowerScheme,
-                        delegate { return captured; },
-                        delegate { return BoostEngine.SwitchToHighPerformance(); });
+                        delegate { return captured = BoostEngine.ActiveSchemeGuid(); },
+                        delegate
+                        {
+                            lock (gate)
+                                if (realtimeTx == null || !BoostEngine.StagePower(realtimeTx, captured)) return false;
+                            return BoostEngine.SwitchToHighPerformance();
+                        });
                     if (!ar.Ok) AddDegraded("power-denied");
                     else
                     {
@@ -259,7 +276,12 @@ namespace FrameForge.Sys
             {
                 AcquireResult ar = SystemResourceArbiter.Instance.Acquire(this, ResourceKind.TimerResolution,
                     delegate { return "1"; },
-                    delegate { return BoostEngine.AcquireHighResTimer(); });
+                    delegate
+                    {
+                        lock (gate)
+                            if (!StageRealtimeTimerLocked()) return false;
+                        return BoostEngine.AcquireHighResTimer();
+                    });
                 if (!ar.Ok) AddDegraded("timer-denied");
                 else
                 {
@@ -282,19 +304,26 @@ namespace FrameForge.Sys
             }
             catch (Exception ex) { Log.Write("global boost timer: " + ex.Message); AddDegraded("timer-denied"); }
 
-            bool startWatchdog = false;
+            bool committed;
             lock (gate)
             {
-                if (!active) return;
-                EnsureRealtimeTransactionLocked(powerOld);
-                startWatchdog = realtimeTx != null && realtimeTx.Actions.Count > 0;
-                timer = new Timer(OnTick, null, 0, TickMs);
+                if (!active || realtimeTx == null) return;
+                realtimeTx.State = TxState.COMMITTED;
+                committed = SaveRealtimeTxLocked();
+                if (committed) timer = new Timer(OnTick, null, 0, TickMs);
             }
-            if (startWatchdog) BoostEngine.EnsureWatchdog();
+            if (!committed)
+            {
+                StopCore();
+                AddDegraded("journal-write");
+                return;
+            }
             Log.Write("global boost: started");
         }
 
-        public void Stop()
+        public void Stop() { lock (lifecycle) StopCore(); }
+
+        private void StopCore()
         {
             Timer t = null;
             bool period, power;
@@ -324,7 +353,6 @@ namespace FrameForge.Sys
                 nextMemCheck = DateTime.MinValue;
                 tx = realtimeTx;
                 realtimeTx = null;
-                if (tx == null) tx = BoostJournal.Load(OwnerKind.REALTIME);
             }
 
             if (t != null)
@@ -380,19 +408,28 @@ namespace FrameForge.Sys
             return true;
         }
 
-        private void EnsureRealtimeTransactionLocked(string powerOld)
+        private bool BeginRealtimeLocked(string powerOld, out string failure)
         {
-            if (realtimeTx != null) return;
-            realtimeTx = BoostJournal.NewTransaction(OwnerKind.REALTIME, 0, "", Process.GetCurrentProcess().SessionId);
-            realtimeTx.State = TxState.COMMITTED;
-            JournalAction power = BoostJournal.NewAction(realtimeTx, ActionKind.POWER_SCHEME, null,
+            failure = "pending-recovery";
+            if (realtimeTx != null) return false;
+            Transaction staged = BoostJournal.NewTransaction(OwnerKind.REALTIME, 0, "", Process.GetCurrentProcess().SessionId);
+            JournalAction power = BoostJournal.NewAction(staged, ActionKind.POWER_SCHEME, null,
                 powerOld, BoostEngine.SchemeHigh);
             power.Owner = OwnerKind.REALTIME;
-            JournalAction timerAction = BoostJournal.NewAction(realtimeTx, ActionKind.TIMER_RESOLUTION, null, "1", "1");
+            JournalAction timerAction = BoostJournal.NewAction(staged, ActionKind.TIMER_RESOLUTION, null, "1", "1");
             timerAction.Owner = OwnerKind.REALTIME;
             timerAction.RequiresLiveOwner = true;
-            // 第一个系统写操作前就落 PENDING 并启动看门狗。
-            SaveRealtimeTxLocked();
+            if (!BoostJournal.PrepareGuarded(staged, BoostEngine.EnsureWatchdog, out failure)) return false;
+            realtimeTx = staged;
+            return true;
+        }
+
+        private bool StageRealtimeTimerLocked()
+        {
+            if (realtimeTx == null) return false;
+            foreach (JournalAction a in realtimeTx.Actions)
+                if (a.Kind == ActionKind.TIMER_RESOLUTION) { a.Attempted = true; return SaveRealtimeTxLocked(); }
+            return false;
         }
 
         private void MarkRealtimeResourceApplied(ResourceKind resource, string oldValue)
@@ -406,6 +443,7 @@ namespace FrameForge.Sys
                     JournalAction a = realtimeTx.Actions[i];
                     if (a.Kind != kind) continue;
                     a.Owner = OwnerKind.REALTIME;
+                    a.Attempted = true;
                     if (!string.IsNullOrEmpty(oldValue)) a.Old = oldValue;
                     MarkRealtimeApplied(a);
                 }
@@ -420,13 +458,14 @@ namespace FrameForge.Sys
             a.VerifiedUtc = a.AppliedUtc;
         }
 
-        private void SaveRealtimeTxLocked()
+        private bool SaveRealtimeTxLocked()
         {
-            if (realtimeTx == null || realtimeTx.Actions.Count == 0) return;
+            if (realtimeTx == null || realtimeTx.Actions.Count == 0) return false;
             PruneRealtimeActionsLocked();
             realtimeTx.Res = SystemResourceArbiter.Instance.Snapshot();
-            BoostJournal.Save(realtimeTx);
-            BoostEngine.EnsureWatchdog();
+            bool saved = BoostEngine.SaveRequired(realtimeTx);
+            if (!saved) AddDegraded("journal-write");
+            return saved;
         }
 
         /// <summary>
@@ -456,11 +495,13 @@ namespace FrameForge.Sys
         }
 
         /// <summary>在 SetPriorityClass 前落盘，崩溃后可按 current==old/new 对账。</summary>
-        private void RecordPriorityPending(int pid, string name, uint want, uint old)
+        private bool RecordPriorityPending(int pid, string name, uint want, uint old, IntPtr handle)
         {
-            EnsureRealtimeTransactionLocked("");
+            if (realtimeTx == null || old == 0 || !BoostEngine.EnsureWatchdog()) return false;
             JournalAction a = FindRealtimePriority(pid, true);
             ProcessGuard guard = BoostJournal.MakeGuard(pid, name, -1);
+            if (!BoostNativeState.MatchesHandle(handle, guard)) return false;
+            if (a != null && a.Target.StartTime != guard.StartTime) a = null;
             if (a == null)
                 a = BoostJournal.NewAction(realtimeTx, ActionKind.PRIORITY_CLASS, guard,
                     old.ToString(CultureInfo.InvariantCulture), want.ToString(CultureInfo.InvariantCulture));
@@ -470,8 +511,9 @@ namespace FrameForge.Sys
             a.New = want.ToString(CultureInfo.InvariantCulture);
             a.NewClass = (int)want;
             a.Status = ActionStatus.PENDING;
+            a.Attempted = true;
             a.Note = "";
-            SaveRealtimeTxLocked();
+            return SaveRealtimeTxLocked();
         }
 
         private void RecordPriorityApplied(int pid)
@@ -638,22 +680,26 @@ namespace FrameForge.Sys
             }
             try
             {
-                uint cur = Native.GetPriorityClass(h);
-                if (cur == 0) return;
-                if (cur == Native.NORMAL_PRIORITY_CLASS || cur == Native.ABOVE_NORMAL_PRIORITY_CLASS)
-                    Native.SetPriorityClass(h, Native.BELOW_NORMAL_PRIORITY_CLASS);
-                BoostEngine.SetProcessEcoQoS(h, true);
-
-                var item = new SavedPriority();
-                item.Pid = pid;
-                item.Name = name;
-                item.Priority = cur;
-                item.Role = 3;
-                try { item.StartTime = proc.StartTime.Ticks; } catch { item.StartTime = 0; }
-                try { item.Path = Native.ProcessPath(pid); } catch { item.Path = ""; }
                 lock (gate)
                 {
-                    if (active && !tamed.ContainsKey(pid)) tamed[pid] = item;
+                    if (!active || realtimeTx == null || tamed.ContainsKey(pid) || saved.ContainsKey(pid)
+                        || !BoostEngine.EnsureWatchdog()) return;
+                    uint cur = Native.GetPriorityClass(h);
+                    if (cur == 0) return;
+                    ProcessGuard guard = BoostJournal.MakeGuard(pid, name, proc.SessionId);
+                    if (!BoostNativeState.MatchesHandle(h, guard)) return;
+                    bool priority = false;
+                    if ((cur == Native.NORMAL_PRIORITY_CLASS || cur == Native.ABOVE_NORMAL_PRIORITY_CLASS)
+                        && RecordPriorityPending(pid, name, Native.BELOW_NORMAL_PRIORITY_CLASS, cur, h))
+                    {
+                        priority = Native.SetPriorityClass(h, Native.BELOW_NORMAL_PRIORITY_CLASS);
+                        if (priority) RecordPriorityApplied(pid);
+                        else RecordPriorityFailed(pid, "set-priority-refused");
+                    }
+                    bool eco = BoostEngine.TryApplyEco(realtimeTx, h, guard);
+                    if (eco || priority)
+                        tamed[pid] = new SavedPriority { Pid = pid, Name = name, Priority = cur,
+                            Role = 3, StartTime = guard.StartTime, Path = Native.ProcessPath(pid) };
                 }
             }
             catch { }
@@ -741,7 +787,7 @@ namespace FrameForge.Sys
                 if (cur == want) return 2;
                 if (cur == Native.HIGH_PRIORITY_CLASS && want != Native.HIGH_PRIORITY_CLASS) return 2;
                 if (cur == Native.REALTIME_PRIORITY_CLASS) return 2;
-                RecordPriorityPending(pid, name, want, cur);
+                if (!RecordPriorityPending(pid, name, want, cur, h)) return 0;
                 if (!Native.SetPriorityClass(h, want))
                 {
                     RecordPriorityFailed(pid, "set-priority-refused");
@@ -807,27 +853,8 @@ namespace FrameForge.Sys
                 else target = null;
                 if (target == null) return;
 
-                bool restored = false;
-                IntPtr h = IntPtr.Zero;
-                try
-                {
-                    if (!Matches(target)) restored = true; // 已退出或 PID 已复用，无需再写。
-                    else
-                    {
-                        h = Native.OpenProcess(Native.PROCESS_SET_INFORMATION | Native.PROCESS_QUERY_INFORMATION,
-                            false, target.Pid);
-                        if (h != IntPtr.Zero)
-                        {
-                            uint cur = Native.GetPriorityClass(h);
-                            if (cur == target.Priority) restored = true;
-                            else if (cur == Native.HIGH_PRIORITY_CLASS || cur == Native.ABOVE_NORMAL_PRIORITY_CLASS)
-                                restored = Native.SetPriorityClass(h, target.Priority);
-                        }
-                    }
-                }
-                catch { }
-                finally { if (h != IntPtr.Zero) Native.CloseHandle(h); }
-                if (restored) MarkRealtimePriorityReverted(oldPid);
+                if (BoostJournal.ReconcileLivePriority(realtimeTx, oldPid, target.StartTime))
+                    MarkRealtimePriorityReverted(oldPid);
             }
         }
 
@@ -865,54 +892,13 @@ namespace FrameForge.Sys
 
         private void RestorePriorities()
         {
-            SavedPriority[] items;
-            SavedPriority[] tamedItems;
+            // System settings are restored once by the on-disk journal, below.
             lock (gate)
             {
-                items = new SavedPriority[saved.Count];
-                saved.Values.CopyTo(items, 0);
                 saved.Clear();
-                tamedItems = new SavedPriority[tamed.Count];
-                tamed.Values.CopyTo(tamedItems, 0);
                 tamed.Clear();
                 prevCpuTicks.Clear();
                 prevCpuAtUtc = DateTime.MinValue;
-            }
-
-            for (int i = 0; i < items.Length; i++)
-            {
-                SavedPriority s = items[i];
-                IntPtr h = IntPtr.Zero;
-                try
-                {
-                    // 进程已退出或者 PID 已被复用（含同名重启），直接跳过。
-                    if (!Matches(s)) continue;
-                    h = Native.OpenProcess(Native.PROCESS_SET_INFORMATION | Native.PROCESS_QUERY_INFORMATION, false, s.Pid);
-                    if (h == IntPtr.Zero) continue;
-                    uint cur = Native.GetPriorityClass(h);
-                    if (cur != Native.HIGH_PRIORITY_CLASS && cur != Native.ABOVE_NORMAL_PRIORITY_CLASS) continue;
-                    Native.SetPriorityClass(h, s.Priority);
-                }
-                catch { }
-                finally { if (h != IntPtr.Zero) Native.CloseHandle(h); }
-            }
-
-            for (int i = 0; i < tamedItems.Length; i++)
-            {
-                SavedPriority s = tamedItems[i];
-                IntPtr h = IntPtr.Zero;
-                try
-                {
-                    if (!Matches(s)) continue;
-                    h = Native.OpenProcess(Native.PROCESS_SET_INFORMATION | Native.PROCESS_QUERY_LIMITED_INFORMATION, false, s.Pid);
-                    if (h == IntPtr.Zero) continue;
-                    BoostEngine.SetProcessEcoQoS(h, false);
-                    uint cur = Native.GetPriorityClass(h);
-                    if (cur == Native.BELOW_NORMAL_PRIORITY_CLASS && s.Priority != 0)
-                        Native.SetPriorityClass(h, s.Priority);
-                }
-                catch { }
-                finally { if (h != IntPtr.Zero) Native.CloseHandle(h); }
             }
         }
 
@@ -995,10 +981,12 @@ namespace FrameForge.Sys
                 int gamePid;
                 if (!Monitor.FindFullscreenWindow(out gamePid)) return;
 
-                // A-9：与一键加速共享节流窗口，避免两项叠加反复挤压工作集造成抖动。
-                if (!SystemResourceArbiter.TryNoteMemoryTrim()) return;
-                // 只清待命列表,不刷新已修改列表也不动工作集。
-                if (!MemEngine.PurgeStandbyOnly()) return;
+                if (!MemEngine.PurgeStandbyOnly(delegate
+                {
+                    int current;
+                    lock (gate) { if (!active || realtimeTx == null || realtimeTx.JournalWriteFailed) return false; }
+                    return Monitor.FindFullscreenWindow(out current) && current == gamePid;
+                })) return;
                 lock (gate)
                 {
                     if (active)

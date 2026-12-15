@@ -118,9 +118,17 @@ namespace FrameForge.Sys
             {
                 int v = Target(i, fraction);
                 if (v < 0) continue;
-                try { setDvc(targets[i], 0, v); }
+                try { RefreshTarget(i, v); }
                 catch { }
             }
+        }
+
+        private static void RefreshTarget(int i, int value)
+        {
+            var info = new DvcInfo { version = DvcInfoVer1 };
+            if (getDvc(targets[i], 0, ref info) != Ok || info.current == value) return;
+            // Reapply a driver reset, not a new level selected in NVIDIA Control Panel.
+            if (info.current == saved[i]) setDvc(targets[i], 0, value);
         }
 
         /// <summary>把数字振动还原成接管前的值。</summary>

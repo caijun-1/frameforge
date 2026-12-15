@@ -268,6 +268,19 @@ namespace FrameForge.Sys
         public void Restore()
         {
             affinity.Restore();
+            Forget();
+        }
+
+        internal void ConfigureJournal(Func<int, string, long, long, bool> mask,
+            Func<int, string, uint[], uint[], bool> sets)
+        {
+            affinity.BeforeMask = mask;
+            affinity.BeforeCpuSets = sets;
+        }
+
+        internal void Forget()
+        {
+            affinity.Forget();
             lock (stateGate)
             {
                 state = new CoreSchedulerState();

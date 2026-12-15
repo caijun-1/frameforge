@@ -286,7 +286,7 @@ namespace FrameForge.Sys
             it.Key = "health.gpu";
             it.Id = "gpu";
             it.Rec = I18n.T("health.rec.gpu");
-            if (s == null || s.GpuName.Length == 0)
+            if (s == null || (s.GpuName.Length == 0 && s.Gpu < 0 && s.GpuTemp < 0 && !s.VramKnown))
             {
                 it.Level = HealthLevel.Info;
                 it.Value = I18n.T("health.val.unknown");
@@ -296,11 +296,16 @@ namespace FrameForge.Sys
 
             // NVML 走 NVIDIA,ADL 走 AMD,两者都算正常;只剩系统计数器时才提示可能缺温度。
             bool sensed = s.GpuFromNvml || s.GpuFromAmd;
-            it.Level = sensed ? HealthLevel.Ok : HealthLevel.Info;
+            it.Level = s.Gpu >= 0 && s.GpuTemp >= 0 ? HealthLevel.Ok : HealthLevel.Info;
             // NVML 的名字去掉了厂商前缀,这里补回来,显示完整的显卡型号。
-            it.Value = s.GpuFromNvml ? "NVIDIA " + s.GpuName : s.GpuName;
-            if (sensed) it.Note = I18n.T("health.gpu.ready");
+            it.Value = (s.GpuFromNvml && !s.GpuName.StartsWith("NVIDIA ", StringComparison.OrdinalIgnoreCase))
+                ? "NVIDIA " + s.GpuName : s.GpuName;
+            if (it.Value.Length == 0) it.Value = I18n.T("health.val.unknown");
+            if (s.Gpu >= 0 && s.GpuTemp >= 0) it.Note = I18n.T("health.gpu.ready");
+            else if (sensed) it.Note = I18n.T("health.gpu.partial");
             else it.Note = I18n.T(IsAmdName(s.GpuName) ? "health.gpu.amd" : "health.gpu.pdh");
+            if (s.GpuFromWindows) it.Note += " · " + I18n.T("mon.gpu.windows");
+            if (s.VramAllAdapters) it.Note += " · " + I18n.T("mon.vram.all");
             return it;
         }
 

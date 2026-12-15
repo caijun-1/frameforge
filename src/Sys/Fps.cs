@@ -13,7 +13,9 @@ namespace FrameForge.Sys
         Running = 1,
         NotInstalled = 2,
         NeedAdmin = 3,
-        Failed = 4
+        Failed = 4,    // 自动退避中
+        Waiting = 5,   // 已启动采集，等待第一帧
+        Paused = 6     // 本局自动重试已达上限，等待回焦或手动重试
     }
 
     /// <summary>
@@ -63,10 +65,12 @@ namespace FrameForge.Sys
         internal struct Readings
         {
             internal double Fps, Low1, Low01, FrameTime;
-            internal int StutterCount;
+            internal int StutterCount, TargetPid;
+            internal long Generation, StutterEpoch;
         }
 
-        private Readings readings = new Readings { Fps = -1, Low1 = -1, Low01 = -1, FrameTime = -1 };
+        private Readings readings = new Readings
+            { Fps = -1, Low1 = -1, Low01 = -1, FrameTime = -1, TargetPid = -1 };
         internal Readings Snapshot() { lock (Gate) return readings; }
         public double Fps { get { return Snapshot().Fps; } }
         public double Low1 { get { return Snapshot().Low1; } }
@@ -320,12 +324,20 @@ namespace FrameForge.Sys
         }
 
         // 换进程、换主交换链或采集终止时，数字、低帧、卡顿与图表一起失效。
-        private void ResetReadings()
+        private void ResetReadings(bool targetChanged = false)
         {
             windowHead = windowCount = graphHead = graphCount = 0;
             lastAggregateAt = firstFrameT = graphBucketStart = double.MinValue;
             avgMs = graphBucketPeak = 0;
-            readings = new Readings { Fps = -1, Low1 = -1, Low01 = -1, FrameTime = -1 };
+            readings = new Readings
+            {
+                Fps = -1, Low1 = -1, Low01 = -1, FrameTime = -1,
+                TargetPid = wantedPid,
+                Generation = readings.Generation + 1,
+                // 采集/主链换代仍保留累计值；只有 Track 改目标才另起计数段。
+                StutterEpoch = readings.StutterEpoch + (targetChanged ? 1 : 0),
+                StutterCount = targetChanged ? 0 : readings.StutterCount
+            };
         }
 
         // 供 --selftest 直接传入确定性样本，不需要启动 PresentMon。
@@ -351,14 +363,11 @@ namespace FrameForge.Sys
             readings.FrameTime = ms;
 
             if (firstFrameT == double.MinValue) firstFrameT = t;
-            if (ms <= 500.0)
-            {
-                if (avgMs > 0 && (t - firstFrameT) >= 3.0 && ms > Math.Max(avgMs * 2.0, avgMs + 12.0))
-                {
-                    readings.StutterCount++;
-                }
-                avgMs = avgMs <= 0 ? ms : (avgMs * 0.95 + ms * 0.05);
-            }
+            // 真正的 >500 ms 长帧仍算卡顿，但不让极端帧污染平滑基线。
+            if (avgMs > 0 && (t - firstFrameT) >= 3.0 && ms > Math.Max(avgMs * 2.0, avgMs + 12.0)
+                && readings.StutterCount < int.MaxValue)
+                readings.StutterCount++;
+            if (ms <= 500.0) avgMs = avgMs <= 0 ? ms : (avgMs * 0.95 + ms * 0.05);
 
             float msF = (float)ms;
             if (graphBucketStart == double.MinValue)

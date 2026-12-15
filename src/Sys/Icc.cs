@@ -759,7 +759,15 @@ namespace FrameForge.Sys
                     double off = Math.Abs(m[row * 5 + 4]);
                     if (off > worst) worst = off;
                 }
-                detail = "sRGB identity, max deviation " + worst.ToString("0.000", CultureInfo.InvariantCulture);
+                string missing = Path.Combine(Path.GetTempPath(), "FrameForge-missing-" + Guid.NewGuid().ToString("N"), "profile.icc");
+                if (Load(missing, out err) != null || err != "file not found")
+                { detail = "missing ICC incorrectly available"; return false; }
+                var settings = new Settings { FilterIcc = missing, FilterPreset = 8, FilterIntensity = 100 };
+                float[] fallback = Filter.Current(settings), identity = Filter.Identity();
+                for (int j = 0; j < identity.Length; j++)
+                    if (fallback[j] != identity[j]) { detail = "missing ICC silently applied another preset"; return false; }
+                detail = "sRGB identity, max deviation " + worst.ToString("0.000", CultureInfo.InvariantCulture)
+                    + "; unavailable ICC stays neutral";
                 return worst < 0.05;
             }
             catch (Exception ex) { detail = ex.Message; return false; }

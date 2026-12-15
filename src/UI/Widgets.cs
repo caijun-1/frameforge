@@ -573,97 +573,96 @@ namespace FrameForge.UI
     /// <summary>帧率折线图:退游报告卡和战绩详情共用同一套画法。</summary>
     internal static class FpsChart
     {
-        /// <summary>抽稀后的帧率序列;旧记录没有曲线时退回一条平均帧率水平线。</summary>
         public static double[] Series(SessionRecord r)
         {
-            if (r == null) return null;
-            if (r.FpsSeries != null && r.FpsSeries.Length >= 2)
-            {
-                int n = 0;
-                for (int i = 0; i < r.FpsSeries.Length; i++)
-                    if (r.FpsSeries[i] > 0) n++;
-                if (n >= 2)
-                {
-                    var list = new double[n];
-                    int k = 0;
-                    for (int i = 0; i < r.FpsSeries.Length; i++)
-                        if (r.FpsSeries[i] > 0) list[k++] = r.FpsSeries[i];
-                    return list;
-                }
-            }
-            if (r.FpsAvg > 0) return new double[] { r.FpsAvg, r.FpsAvg };
+            if (r == null || r.FpsSeries == null) return null;
+            // 保留零值作为缺测，不以假想平均线代替实际曲线。
+            foreach (double x in r.FpsSeries) if (x > 0 && x <= 100000) return r.FpsSeries;
             return null;
         }
 
-        /// <summary>面积 + 折线 + 平均线 + 峰值点;plot 是曲线可用的矩形,不含标题。</summary>
-        public static void Plot(Graphics g, Rectangle plot, double[] series)
+        internal static string Caption(SessionRecord r)
         {
-            if (series == null || series.Length < 2) return;
-            if (plot.Width < 4 || plot.Height < 4) return;
+            return (r.FpsObserved == null || r.FpsObserved.Length == 0)
+                ? I18n.T("report.chart.legacy") : I18n.T("report.chart");
+        }
 
-            double min = series[0], max = series[0];
-            int maxAt = 0;
-            for (int i = 1; i < series.Length; i++)
-            {
-                double v = series[i];
-                if (v < min) min = v;
-                if (v > max) { max = v; maxAt = i; }
-            }
+        internal static double Peak(SessionRecord r, double[] series)
+        {
+            if (r.FpsMax > 0) return r.FpsMax;
+            double max = 0;
+            foreach (double v in series) if (v > max && v <= 100000) max = v;
+            return max;
+        }
 
-            // 纵轴留一点余量,曲线不会贴顶或贴底;下限不低于 0。
-            double span = Math.Max(4, max - min);
-            double lo = Math.Max(0, min - span * 0.15);
-            double hi = max + span * 0.15;
-            if (hi - lo < 1) hi = lo + 1;
+        private static bool FullBucket(SessionRecord r, int i)
+        {
+            if (r.FpsObserved == null || r.FpsObserved.Length != r.FpsSeries.Length) return true;
+            int step = Math.Max(1, r.FpsStep);
+            int span = Math.Min(step, Math.Max(1, r.Seconds - i * step));
+            int expected = Math.Max(1, (span + SessionTimeline.BaseStep - 1) / SessionTimeline.BaseStep);
+            return r.FpsObserved[i] >= expected;
+        }
 
-            using (var p = new Pen(Theme.Border, 1f))
-            {
-                for (int i = 1; i <= 3; i++)
-                {
-                    int gy = plot.Top + plot.Height * i / 4;
-                    g.DrawLine(p, plot.Left, gy, plot.Right, gy);
-                }
-            }
-
-            PointF[] pts = new PointF[series.Length];
+        /// <summary>共同的全局时间轴。缺测桶不连线；混合覆盖桶只画孤点，不假装全覆盖。</summary>
+        public static void Plot(Graphics g, Rectangle plot, double[] series, SessionRecord r)
+        {
+            if (series == null || series.Length == 0 || plot.Width < 4 || plot.Height < 4) return;
+            double min = double.MaxValue, max = 0;
+            int maxAt = -1;
             for (int i = 0; i < series.Length; i++)
             {
-                float x = plot.Left + (float)plot.Width * i / (series.Length - 1);
-                float v = plot.Bottom - (float)((series[i] - lo) / (hi - lo)) * plot.Height;
-                if (v < plot.Top) v = plot.Top;
-                if (v > plot.Bottom) v = plot.Bottom;
-                pts[i] = new PointF(x, v);
+                double v = series[i];
+                if (!(v > 0 && v <= 100000)) continue;
+                min = Math.Min(min, v);
+                if (max < v) { maxAt = i; max = v; }
             }
+            if (maxAt < 0) return;
+            if (r.FpsAvg > 0) { min = Math.Min(min, r.FpsAvg); max = Math.Max(max, r.FpsAvg); }
+            double span = Math.Max(4, max - min);
+            double lo = Math.Max(0, min - span * 0.15), hi = max + span * 0.15;
+            int step = Math.Max(1, Math.Min(10000000, r.FpsStep));
+            double duration = Math.Max((series.Length - 1) * (double)step, Math.Max(step, r.Seconds));
 
-            // 平涂的浅色面积只用于衬托曲线，不使用廉价的发光渐变。
-            using (var path = new GraphicsPath())
+            using (var grid = new Pen(Theme.Border, 1f))
+                for (int i = 1; i <= 3; i++)
+                {
+                    float y = plot.Top + plot.Height * i / 4f;
+                    g.DrawLine(grid, plot.Left, y, plot.Right, y);
+                }
+
+            var pts = new PointF[series.Length];
+            var present = new bool[series.Length];
+            using (var fill = new SolidBrush(Color.FromArgb(Theme.Dark ? 22 : 16, Theme.Accent)))
+            using (var point = new SolidBrush(Theme.Accent))
+            using (var p = new Pen(Theme.Accent, Math.Max(1.25f, Ui.Fp(1.5f))) { LineJoin = LineJoin.Round })
             {
-                path.AddLines(pts);
-                path.AddLine(pts[pts.Length - 1].X, plot.Bottom, pts[0].X, plot.Bottom);
-                path.CloseFigure();
-                using (var fill = new SolidBrush(Color.FromArgb(Theme.Dark ? 22 : 16, Theme.Accent)))
-                    g.FillPath(fill, path);
+                for (int i = 0; i < series.Length; i++)
+                {
+                    double v = series[i];
+                    if (!(v > 0 && v <= 100000)) continue;
+                    double seconds = (i + 0.5) * step;
+                    float x = plot.Left + (plot.Width - 1) * (float)(Math.Min(duration, seconds) / duration);
+                    float y = plot.Bottom - (plot.Height - 1) * (float)((v - lo) / (hi - lo));
+                    pts[i] = new PointF(x, y);
+                    present[i] = true;
+                    if (i > 0 && present[i - 1] && FullBucket(r, i - 1) && FullBucket(r, i))
+                    {
+                        PointF prev = pts[i - 1];
+                        g.FillPolygon(fill, new [] { prev, pts[i], new PointF(x, plot.Bottom), new PointF(prev.X, plot.Bottom) });
+                        g.DrawLine(p, prev, pts[i]);
+                    }
+                    else g.FillEllipse(point, x - 1.3f, y - 1.3f, 2.6f, 2.6f);
+                }
+                PointF peak = pts[maxAt];
+                g.FillRectangle(point, peak.X - Ui.Px(2), peak.Y - Ui.Px(2), Ui.Px(4), Ui.Px(4));
             }
-
-            using (var p = new Pen(Theme.Accent, 2f))
+            if (r.FpsAvg > 0)
             {
-                p.LineJoin = LineJoin.Round;
-                g.DrawLines(p, pts);
+                float y = plot.Bottom - (plot.Height - 1) * (float)((r.FpsAvg - lo) / (hi - lo));
+                using (var p = new Pen(Color.FromArgb(150, Theme.Sub), 1f) { DashStyle = DashStyle.Dash })
+                    g.DrawLine(p, plot.Left, y, plot.Right, y);
             }
-
-            // 平均线
-            double sum = 0;
-            for (int i = 0; i < series.Length; i++) sum += series[i];
-            float ay = plot.Bottom - (float)((sum / series.Length - lo) / (hi - lo)) * plot.Height;
-            using (var p = new Pen(Color.FromArgb(150, Theme.Sub), 1f))
-            {
-                p.DashStyle = DashStyle.Dash;
-                g.DrawLine(p, plot.Left, ay, plot.Right, ay);
-            }
-
-            // 峰值使用小型方形遥测游标，和导航选中态保持同一种视觉语言。
-            using (var b = new SolidBrush(Theme.Accent))
-                g.FillRectangle(b, pts[maxAt].X - Ui.Px(3), pts[maxAt].Y - Ui.Px(3), Ui.Px(6), Ui.Px(6));
         }
     }
 }

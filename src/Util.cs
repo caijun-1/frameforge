@@ -51,6 +51,25 @@ namespace FrameForge
     /// </summary>
     public static class SafeFile
     {
+        // 对用户设置使用严格原子替换；不支持原子替换的文件系统宁可保留旧文件。
+        internal static void WriteAtomic(string path, byte[] data, bool replace, string backup, Action beforeCommit)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                using (var fs = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+                {
+                    fs.Write(data, 0, data.Length);
+                    fs.Flush(true);
+                }
+                if (beforeCommit != null) beforeCommit();
+                if (replace) File.Replace(temp, path, backup);
+                else File.Move(temp, path);
+            }
+            finally { try { File.Delete(temp); } catch { } }
+        }
+
         public static void WriteAllText(string path, string text, Encoding enc)
         {
             string tmp = path + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";

@@ -181,12 +181,12 @@ namespace FrameForge.UI
             int th = Ui.Px(70);
             int statsY = Ui.Px(432);
             Stat(g, pad, statsY, tw, th, I18n.T("report.stat.cpu"), Pct(rec.CpuAvg), Pct(rec.CpuMax), "", Theme.Faint);
-            Stat(g, pad + tw + gap, statsY, tw, th, I18n.T("report.stat.gpu"), Pct(rec.GpuAvg), Pct(rec.GpuMax), "", Theme.Faint);
+            Stat(g, pad + tw + gap, statsY, tw, th, I18n.T(rec.GpuSystemScope ? "mon.gpu.windows" : "report.stat.gpu"), Pct(rec.GpuAvg), Pct(rec.GpuMax), "", Theme.Faint);
             Stat(g, pad + (tw + gap) * 2, statsY, tw, th, I18n.T("report.stat.temp"), Temp(rec.GpuTempAvg), Temp(rec.GpuTempMax),
                 tempDelta, tempGood ? Theme.Accent : Theme.Warn);
             statsY += th + gap;
             Stat(g, pad, statsY, tw, th, I18n.T("report.stat.ram"), Mb(rec.RamAvg), Mb(rec.RamMax), "", Theme.Faint);
-            Stat(g, pad + tw + gap, statsY, tw, th, I18n.T("report.stat.vram"), Mb(rec.VramMax), "", "", Theme.Faint);
+            Stat(g, pad + tw + gap, statsY, tw, th, I18n.T(rec.VramSystemScope ? "mon.vram.all" : "report.stat.vram"), rec.VramMax == 0 ? "0 MB" : Mb(rec.VramMax), "", "", Theme.Faint);
             Stat(g, pad + (tw + gap) * 2, statsY, tw, th, I18n.T("report.stat.power"),
                 I18n.T("report.w", rec.Power.ToString("0")), "", "", Theme.Faint);
 
@@ -259,14 +259,14 @@ namespace FrameForge.UI
         {
             Tile(g, r);
             int pad = Ui.Px(16);
-            Txt(g, I18n.T("report.chart"), Theme.Bold(9f), Theme.Sub,
+            Txt(g, FpsChart.Caption(rec), Theme.Bold(9f), Theme.Sub,
                 new Rectangle(r.Left + pad, r.Top + Ui.Px(10), r.Width - pad * 2, Ui.Px(18)),
                 TextFormatFlags.Left);
 
             double[] series = FpsChart.Series(rec);
             Rectangle plot = new Rectangle(r.Left + pad, r.Top + Ui.Px(36),
                 r.Width - pad * 2, r.Height - Ui.Px(52));
-            if (series == null || series.Length < 2 || plot.Height < Ui.Px(30))
+            if (series == null || plot.Height < Ui.Px(30))
             {
                 Txt(g, I18n.T("report.chart.none"), Theme.Regular(9f), Theme.Faint,
                     new Rectangle(r.Left + pad, r.Top + Ui.Px(40), r.Width - pad * 2, Ui.Px(60)),
@@ -274,78 +274,13 @@ namespace FrameForge.UI
                 return;
             }
 
-            double max = series[0], sum = 0;
-            for (int i = 0; i < series.Length; i++)
-            {
-                if (series[i] > max) max = series[i];
-                sum += series[i];
-            }
-            double avg = sum / series.Length;
-
-            Txt(g, I18n.T("report.chart.avg") + " " + avg.ToString("0")
+            double max = FpsChart.Peak(rec, series);
+            Txt(g, I18n.T("report.chart.avg") + " " + Fmt(rec.FpsAvg, "0")
                     + "      " + I18n.T("report.chart.peak") + " " + max.ToString("0"),
                 Theme.Regular(8.6f), Theme.Faint,
                 new Rectangle(r.Left + pad, r.Top + Ui.Px(10), r.Width - pad * 2, Ui.Px(18)),
                 TextFormatFlags.Right);
-
-            PlotFlat(g, plot, series);
-        }
-
-        private static void PlotFlat(Graphics g, Rectangle plot, double[] series)
-        {
-            double min = series[0], max = series[0], sum = 0;
-            int maxAt = 0;
-            for (int i = 0; i < series.Length; i++)
-            {
-                double v = series[i];
-                if (v < min) min = v;
-                if (v > max) { max = v; maxAt = i; }
-                sum += v;
-            }
-            double avg = sum / series.Length;
-
-            double span = Math.Max(max - min, Math.Max(max * 0.06, 4));
-            double lo = Math.Max(0, min - span * 0.35);
-            double hi = max + span * 0.25;
-
-            g.SetClip(plot);
-            using (var grid = new Pen(Theme.Border, 1f) { DashStyle = DashStyle.Dash })
-            {
-                for (int i = 0; i < 3; i++)
-                {
-                    float gy = plot.Top + (float)i * plot.Height / 2f;
-                    g.DrawLine(grid, plot.Left, gy, plot.Right, gy);
-                }
-            }
-
-            int n = series.Length;
-            var pts = new PointF[n];
-            for (int i = 0; i < n; i++)
-            {
-                float fx = plot.Left + (float)i * (plot.Width - 1) / Math.Max(1, n - 1);
-                float fy = plot.Bottom - (float)((series[i] - lo) / (hi - lo)) * (plot.Height - 1);
-                pts[i] = new PointF(fx, fy);
-            }
-
-            using (var area = new GraphicsPath())
-            {
-                area.AddLines(pts);
-                area.AddLine(pts[n - 1], new PointF(pts[n - 1].X, plot.Bottom));
-                area.AddLine(new PointF(pts[n - 1].X, plot.Bottom), new PointF(pts[0].X, plot.Bottom));
-                area.CloseFigure();
-                using (var b = new SolidBrush(Theme.Alpha(Theme.Accent, Theme.Dark ? 26 : 18)))
-                    g.FillPath(b, area);
-            }
-            using (var line = new Pen(Theme.Accent, Math.Max(1.25f, Ui.Fp(1.5f))) { LineJoin = LineJoin.Round })
-                g.DrawLines(line, pts);
-
-            float ay = plot.Bottom - (float)((avg - lo) / (hi - lo)) * (plot.Height - 1);
-            using (var p = new Pen(Theme.Sub, Math.Max(1f, Ui.Fp(1))) { DashStyle = DashStyle.Dash })
-                g.DrawLine(p, plot.Left, ay, plot.Right, ay);
-
-            using (var b = new SolidBrush(Theme.Accent))
-                g.FillEllipse(b, pts[maxAt].X - Ui.Fp(3), pts[maxAt].Y - Ui.Fp(3), Ui.Fp(6), Ui.Fp(6));
-            g.ResetClip();
+            FpsChart.Plot(g, plot, series, rec);
         }
 
         private void SubCell(Graphics g, Rectangle r, string caption, string value)
@@ -422,7 +357,7 @@ namespace FrameForge.UI
 
         private static string Pct(double v)
         {
-            return v > 0 ? v.ToString("0") + "%" : I18n.T("report.none");
+            return v >= 0 ? v.ToString("0") + "%" : I18n.T("report.none");
         }
 
         private static string Temp(double v)

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -452,7 +452,7 @@ namespace FrameForge.UI
                 // 按钮只有一半宽,长名字会被截断;名字放进气泡,按钮只留状态。
                 pinBtn.Text = I18n.T("boost.pin.tag");
                 pinBtn.Ghost = true;
-                tips.SetToolTip(pinBtn, I18n.T("boost.pin.on", pin) + "\n" + I18n.T("boost.pin.sub"));
+                tips.SetToolTip(pinBtn, I18n.T("boost.pin.on", GameIdentity.FileStem(pin)) + "\n" + I18n.T("boost.pin.sub"));
             }
             pinBtn.Invalidate();
         }
@@ -558,7 +558,8 @@ namespace FrameForge.UI
             cpuRing.SetValue(s.Cpu < 0 ? 0 : s.Cpu / 100.0, s.Cpu < 0 ? I18n.T("mon.none") : threads);
 
             string gpuSub = I18n.T("mon.none");
-            if (s.GpuTemp >= 0) gpuSub = s.GpuTemp.ToString("0") + "°C";
+            if (s.GpuFromWindows) gpuSub = I18n.T("mon.gpu.windows");
+            else if (s.GpuTemp >= 0) gpuSub = s.GpuTemp.ToString("0") + "°C";
             else if (s.GpuName.Length > 0) gpuSub = Shorten(s.GpuName, 18);
             gpuRing.SetValue(s.Gpu < 0 ? 0 : s.Gpu / 100.0, gpuSub);
 
@@ -579,10 +580,10 @@ namespace FrameForge.UI
                 s.GpuTemp >= 0 ? s.GpuTemp.ToString("0") + "°C" : "—",
                 s.GpuClock >= 0 ? s.GpuClock.ToString("0") + " MHz" : "—",
                 s.GpuPower >= 0 ? s.GpuPower.ToString("0") + " W" : "—",
-                s.VramTotal > 0
-                    ? (s.VramUsed / 1073741824.0).ToString("0.0") + " / " +
+                !s.VramKnown ? "—" : s.VramAllAdapters
+                    ? (s.VramUsed / 1073741824.0).ToString("0.0") + " GB · " + I18n.T("mon.vram.all")
+                    : (s.VramUsed / 1073741824.0).ToString("0.0") + " / " +
                       (s.VramTotal / 1073741824.0).ToString("0.0") + " GB"
-                    : "—"
             });
 
             SyncPerf();
@@ -601,7 +602,8 @@ namespace FrameForge.UI
             string name = on && hub.RealBoostName.Length > 0 ? hub.RealBoostName : "—";
             bool degraded = on && (!hub.PowerEffective || !hub.TimerEffective || hub.DegradedReason.Length > 0);
             string text;
-            if (!on) text = I18n.T("boost.real.off");
+            if (!on) text = I18n.T("boost.real.off")
+                + (hub != null && hub.DegradedReason.Length > 0 ? " · " + ReasonLabel(hub.DegradedReason) : "");
             else if (degraded)
                 text = I18n.T("boost.real.partial", name, hub.RealBoostCount) + " · " + ReasonLabel(hub.DegradedReason);
             else text = I18n.T("boost.real.on", name, hub.RealBoostCount);
@@ -705,6 +707,9 @@ namespace FrameForge.UI
             string r = (reason ?? "").ToLowerInvariant();
             if (r.Length == 0) return I18n.T("boost.real.reason.partial");
             var labels = new List<string>();
+            if (r.IndexOf("pending-recovery", StringComparison.Ordinal) >= 0) labels.Add(I18n.T("boost.journal.unreadable"));
+            if (r.IndexOf("journal-write", StringComparison.Ordinal) >= 0) labels.Add(I18n.T("boost.journal.write"));
+            if (r.IndexOf("watchdog-unavailable", StringComparison.Ordinal) >= 0) labels.Add(I18n.T("boost.watchdog"));
             if (r.IndexOf("power", StringComparison.Ordinal) >= 0)
                 labels.Add(I18n.T("boost.real.reason.power"));
             if (r.IndexOf("timer", StringComparison.Ordinal) >= 0)
@@ -1192,10 +1197,10 @@ namespace FrameForge.UI
             onSub = RowSub(I18n.T("ov.on.sub"));
 
             onToggle = new Toggle();
-            onToggle.SetSilent(host.St.OverlayOn);
+            onToggle.SetSilent(host.EffectiveOverlayOn);
             onToggle.CheckedChanged += delegate
             {
-                if (Host.St.OverlayOn == onToggle.Checked) return;
+                if (Host.EffectiveOverlayOn == onToggle.Checked) return;
                 if (rtssOnToggle != null) rtssOnToggle.SetSilent(onToggle.Checked);
                 Host.ToggleOverlay();
             };
@@ -1333,8 +1338,9 @@ namespace FrameForge.UI
                 }
                 else
                 {
-                    // 关掉就立刻把 RTSS 上的字撤掉,不必等下一帧。
+                    // 立即切回内置 HUD；不等下一次采样或另一次设置变化。
                     Rtss.Clear();
+                    if (Host.Ov != null) Host.Ov.ApplySettings();
                 }
                 UpdateRtssSub();
                 UpdateRtssMode();
@@ -1379,10 +1385,10 @@ namespace FrameForge.UI
             rtssOnTitle = RowTitle(I18n.T("ov.on"));
             rtssOnSub = RowSub(I18n.T("ov.rtss.on.sub"));
             rtssOnToggle = new Toggle();
-            rtssOnToggle.SetSilent(host.St.OverlayOn);
+            rtssOnToggle.SetSilent(host.EffectiveOverlayOn);
             rtssOnToggle.CheckedChanged += delegate
             {
-                if (Host.St.OverlayOn == rtssOnToggle.Checked) return;
+                if (Host.EffectiveOverlayOn == rtssOnToggle.Checked) return;
                 onToggle.SetSilent(rtssOnToggle.Checked);
                 Host.ToggleOverlay();
             };
@@ -1713,7 +1719,7 @@ namespace FrameForge.UI
             bool rtss = UpdateRtssMode();
             if (!rtss) UpdateRtssSub();
             if (statusLbl == null) return;
-            bool on = Host.St.OverlayOn;
+            bool on = Host.EffectiveOverlayOn;
             bool game = s != null && s.GamePid > 0;
             string name = s == null ? "" : (s.GameTitle.Length > 0 ? s.GameTitle : s.GameName);
             bool blocked = on && game && Monitor.IsExclusiveFullscreen(s.GamePid);
@@ -1767,12 +1773,13 @@ namespace FrameForge.UI
         private bool UpdateRtssMode()
         {
             if (ovCard == null || rtssCard == null) return false;
-            bool on = Host.St.RtssOsd && Rtss.Running;
+            bool on = Host.St.RtssOsd && Rtss.Running
+                && (Host.Ov == null || !Host.Ov.RtssPublicationFailed);
             ovCard.Visible = !on;
             rtssCard.Visible = on;
             // 两张卡各有一个开关,切卡或快捷键切换时把状态对齐(SetSilent 不触发事件)。
-            if (onToggle != null) onToggle.SetSilent(Host.St.OverlayOn);
-            if (rtssOnToggle != null) rtssOnToggle.SetSilent(Host.St.OverlayOn);
+            if (onToggle != null) onToggle.SetSilent(Host.EffectiveOverlayOn);
+            if (rtssOnToggle != null) rtssOnToggle.SetSilent(Host.EffectiveOverlayOn);
             if (preview != null && preview.RtssMode != on)
             {
                 preview.RtssMode = on;
@@ -1805,8 +1812,9 @@ namespace FrameForge.UI
             }
             if (Rtss.Running)
             {
-                rtssSub.Text = I18n.T("ov.rtss.running");
-                rtssSub.ForeColor = Theme.Accent;
+                bool fallback = Host.Ov != null && Host.Ov.RtssPublicationFailed;
+                rtssSub.Text = I18n.T(fallback ? "ov.rtss.fallback" : "ov.rtss.running");
+                rtssSub.ForeColor = fallback ? Theme.Warn : Theme.Accent;
             }
             else if (Rtss.Installed)
             {
@@ -2156,8 +2164,9 @@ namespace FrameForge.UI
         private readonly TextLabel[] adminItems = new TextLabel[3];
         private readonly TextLabel[] adminMarks = new TextLabel[3];
         private readonly Hairline adminLine;
-        private readonly FlatButton btnFps, btnRtss, btnRtssUninstall, btnAdmin, btnLog, btnWhitelist, btnRestore, btnCheckUpdate;
+        private readonly FlatButton btnFps, btnRetryFps, btnRtss, btnRtssUninstall, btnAdmin, btnLog, btnWhitelist, btnRestore, btnCheckUpdate;
         private readonly TextLabel langTitle, themeTitle, autoTitle, autoSub, trayTitle, traySub;
+        private readonly FlatButton btnAutoRepair;
         private readonly TextLabel boostProfileTitle, boostProfileSub;
         private readonly TextLabel realBoostTitle, realBoostSub;
         private readonly TextLabel showGraphTitle, osdToastTitle;
@@ -2165,7 +2174,8 @@ namespace FrameForge.UI
         private readonly ToolTip tips = new ToolTip();
         private readonly TextLabel memAutoTitle;
         private readonly TextLabel rtssTitle, rtssSub;
-        private readonly TextLabel hotOvTitle, hotOvKey, hotBoostTitle, hotBoostKey, hotFlTitle, hotFlKey;
+        private readonly TextLabel hotOvTitle, hotBoostTitle, hotFlTitle;
+        private readonly FlatButton hotOvKey, hotBoostKey, hotFlKey;
         // RTSS 的下载与静默安装要跑几十秒,期间状态行显示进度,不能被每秒一次的刷新覆盖。
         private bool rtssBusy;
         // 进度只记在这里,整行文案统一由 UpdateRtssStatus 渲染:
@@ -2219,14 +2229,19 @@ namespace FrameForge.UI
             };
 
             autoTitle = RowTitle(I18n.T("set.autostart"));
-            autoSub = RowSub(I18n.T("set.autostart.sub"));
-            tgAuto = new Toggle();
-            tgAuto.SetSilent(host.St.Autostart);
-            tgAuto.CheckedChanged += delegate
+            autoSub = RowSub("");
+            autoSub.Ellipsis = true;
+            tgAuto = new Toggle { Enabled = false };
+            tgAuto.CheckedChanged += delegate { Host.SetAutostart(tgAuto.Checked); };
+            btnAutoRepair = new FlatButton { FontPt = 8.5f, Visible = false };
+            btnAutoRepair.Click += delegate
             {
-                Host.St.Autostart = tgAuto.Checked;
-                Host.St.Save();
-                Host.SetAutostart(tgAuto.Checked);
+                if (Host.AutoStartup.Latest.State == AutostartState.Repair) Host.SetAutostart(true);
+                else
+                {
+                    Host.AutoStartup.Enqueue(null);
+                    UpdateAutostart();
+                }
             };
 
             trayTitle = RowTitle(I18n.T("set.tray"));
@@ -2246,6 +2261,7 @@ namespace FrameForge.UI
             genCard.Controls.Add(autoTitle);
             genCard.Controls.Add(autoSub);
             genCard.Controls.Add(tgAuto);
+            genCard.Controls.Add(btnAutoRepair);
             genCard.Controls.Add(trayTitle);
             genCard.Controls.Add(traySub);
             genCard.Controls.Add(tgTray);
@@ -2291,7 +2307,13 @@ namespace FrameForge.UI
                 Host.St.RealBoost = tgRealBoost.Checked;
                 Host.SaveSettingsSoon();
                 if (Host.RealBoost == null) return;
-                if (tgRealBoost.Checked) Host.RealBoost.Start();
+                if (tgRealBoost.Checked)
+                {
+                    Host.RealBoost.Start();
+                    GlobalBoost.RealBoostState result = Host.RealBoost.State;
+                    if (!result.Active && !string.IsNullOrEmpty(result.DegradedReason))
+                        Host.Toast(I18n.T(MainForm.BoostFailureKey(result.DegradedReason)));
+                }
                 else Host.RealBoost.Stop();
             };
 
@@ -2386,10 +2408,19 @@ namespace FrameForge.UI
             btnFps.FontPt = 9f;
             btnFps.Text = I18n.T("set.fps.download");
             btnFps.Click += delegate { Host.DownloadPresentMon(); };
+            btnRetryFps = new FlatButton();
+            btnRetryFps.Primary = false;
+            btnRetryFps.FontPt = 9f;
+            btnRetryFps.Text = I18n.T("set.fps.retry");
+            btnRetryFps.Click += delegate
+            {
+                if (Host.Fps != null && Host.Fps.Retry()) UpdateStatus();
+            };
 
             fpsCard.Controls.Add(fpsStatus);
             fpsCard.Controls.Add(fpsNote);
             fpsCard.Controls.Add(btnFps);
+            fpsCard.Controls.Add(btnRetryFps);
 
             // RTSS 叠加层:独占全屏时自己的分层窗口画不上去,只能借 RTSS 的 OSD。
             // 没装可以在这里直接装(下载 + 校验 + 静默安装),装了没开就一键启动。
@@ -2484,11 +2515,11 @@ namespace FrameForge.UI
 
             // 快捷键
             hotOvTitle = RowTitle(I18n.T("set.hotkey.overlay"));
-            hotOvKey = RowKey("Ctrl + Alt + O");
+            hotOvKey = ShortcutButton(2);
             hotBoostTitle = RowTitle(I18n.T("set.hotkey.boost"));
-            hotBoostKey = RowKey("Ctrl + Alt + B");
+            hotBoostKey = ShortcutButton(1);
             hotFlTitle = RowTitle(I18n.T("set.hotkey.filter"));
-            hotFlKey = RowKey("Ctrl + Alt + F");
+            hotFlKey = ShortcutButton(3);
             hotCard.Controls.Add(hotOvTitle);
             hotCard.Controls.Add(hotOvKey);
             hotCard.Controls.Add(hotBoostTitle);
@@ -2566,33 +2597,101 @@ namespace FrameForge.UI
                 : I18n.T("set.fps.download");
         }
 
+        private FlatButton ShortcutButton(int action)
+        {
+            var button = new FlatButton { FontPt = 8.5f };
+            button.Click += delegate { Host.RebindHotkey(action); };
+            return button;
+        }
+
+        internal void UpdateHotkeys()
+        {
+            SetShortcutStatus(hotBoostKey, 1);
+            SetShortcutStatus(hotOvKey, 2);
+            SetShortcutStatus(hotFlKey, 3);
+        }
+
+        private void SetShortcutStatus(FlatButton button, int action)
+        {
+            if (button == null) return;
+            int error = Host.HotkeyError(action);
+            string text = Host.St.Hotkey(action);
+            string details = error == HotkeyBindings.Conflict ? I18n.T("set.hotkey.inuse")
+                : error == HotkeyBindings.Unbound ? I18n.T("set.hotkey.unavailable") : I18n.T("set.hotkey.error", error);
+            button.Text = error == 0 ? text : text + "  !";
+            string hint = I18n.T("set.hotkey.edit");
+            if (error != 0) hint += Environment.NewLine + details;
+            button.AccessibleDescription = hint;
+            tips.SetToolTip(button, hint);
+        }
+
+        internal void UpdateAutostart()
+        {
+            var worker = Host.AutoStartup;
+            var result = worker.Latest;
+            bool busy = worker.Busy;
+            bool repair = result.State == AutostartState.Repair;
+            bool unknown = result.State == AutostartState.Unknown;
+            bool conflict = result.State == AutostartState.Conflict;
+            tgAuto.SetSilent(result.State == AutostartState.On || (repair && result.HasEntry));
+            tgAuto.Enabled = !busy && !unknown && !conflict;
+            btnAutoRepair.Visible = !busy && (repair || unknown);
+            btnAutoRepair.Text = I18n.T(repair ? "set.autostart.repair" : "set.autostart.retry");
+            autoSub.Visible = busy || conflict || (result.Failed && !btnAutoRepair.Visible);
+            autoSub.ForeColor = busy ? Theme.Sub : Theme.Warn;
+            autoSub.Text = I18n.T(busy ? "set.autostart.busy" : conflict ? "set.autostart.conflict.short" : "set.autostart.verify.short");
+            string detail = conflict ? I18n.T("set.autostart.conflict") : I18n.T("set.autostart.sub");
+            if (result.Detail.Length != 0) detail += Environment.NewLine + result.Detail;
+            tips.SetToolTip(tgAuto, detail);
+            tips.SetToolTip(autoSub, detail);
+            tips.SetToolTip(btnAutoRepair, detail);
+        }
+
         public void UpdateStatus()
         {
+            UpdateAutostart();
+            UpdateHotkeys();
             if (Host.Fps != null)
             {
                 FpsStatus st = Host.Fps.Status;
                 bool? installed = FpsEngine.InstalledForUi;
-                if (!installed.HasValue)
+                string status = "set.fps.nogame";
+                string note = "set.fps.note";
+                Color color = Theme.Text;
+                if (st == FpsStatus.NeedAdmin)
                 {
-                    fpsStatus.Text = I18n.T("upd.checking");
-                    fpsStatus.ForeColor = Theme.Faint;
+                    status = "set.fps.needadmin";
+                    note = "set.fps.permission_note";
+                    color = Theme.Warn;
                 }
-                else if (!installed.Value)
+                else if (st == FpsStatus.NotInstalled || installed == false)
                 {
-                    fpsStatus.Text = I18n.T("set.fps.missing");
-                    fpsStatus.ForeColor = Theme.Warn;
+                    status = "set.fps.missing";
+                    color = Theme.Warn;
                 }
-                else if (st == FpsStatus.NeedAdmin)
+                else if (st == FpsStatus.Paused || st == FpsStatus.Failed)
                 {
-                    fpsStatus.Text = I18n.T("set.fps.needadmin");
-                    fpsStatus.ForeColor = Theme.Warn;
+                    status = st == FpsStatus.Paused ? "set.fps.paused" : "set.fps.recovering";
+                    note = "set.fps.no_samples_note";
+                    color = Theme.Warn;
                 }
-                else
+                else if (st == FpsStatus.Waiting)
                 {
-                    fpsStatus.Text = I18n.T("set.fps.ready") + "   ·   PresentMon " + FpsEngine.Version;
-                    fpsStatus.ForeColor = Theme.Text;
+                    status = "set.fps.waiting";
+                    color = Theme.Sub;
                 }
+                else if (st == FpsStatus.Running) status = "set.fps.active";
+                else if (!installed.HasValue)
+                {
+                    status = "upd.checking";
+                    color = Theme.Faint;
+                }
+                fpsStatus.Text = I18n.T(status) + (st == FpsStatus.Running ? "   ·   PresentMon " + FpsEngine.Version : "");
+                fpsStatus.ForeColor = color;
+                fpsNote.Text = I18n.T(note);
+                btnRetryFps.Enabled = Host.Fps.CanRetry;
             }
+            else btnRetryFps.Enabled = false;
 
             bool admin = MemEngine.IsAdmin;
             adminStatus.Text = admin ? I18n.T("set.admin.on") : I18n.T("set.admin.off");
@@ -2967,11 +3066,15 @@ namespace FrameForge.UI
             LayoutCards();
         }
 
-        /// <summary>切到设置页时重查一次 RTSS:用户可能刚在别处装了或启动了它。</summary>
+        /// <summary>进入设置时重查外部状态；不在每次页面刷新时访问计划任务。</summary>
         protected override void OnVisibleChanged(EventArgs e)
         {
             base.OnVisibleChanged(e);
-            if (Visible) UpdateStatus();
+            if (Visible && tgAuto != null)
+            {
+                Host.AutoStartup.Enqueue(null);
+                UpdateStatus();
+            }
         }
 
         private void LayoutCards()
@@ -3021,13 +3124,16 @@ namespace FrameForge.UI
             segTheme.SetBounds(colW - pad - segW, Ui.Px(76), segW, Ui.Px(30));
 
             // 常规卡的单行开关不再配副标题:标题本身就说明了作用,省下的一行让卡片更紧凑。
-            autoSub.Visible = false;
             traySub.Visible = false;
             boostProfileSub.Visible = false;
             updateSub.Visible = false;
 
-            autoTitle.SetBounds(pad, Ui.Px(110), colW - pad * 2 - toggleW - Ui.Px(10), Ui.Px(22));
-            tgAuto.SetBounds(colW - pad - toggleW, Ui.Px(110), toggleW, Ui.Px(22));
+            int autoX = colW - pad - toggleW;
+            int autoSpace = Math.Max(Ui.Px(90), (autoX - pad) / 2);
+            autoTitle.SetBounds(pad, Ui.Px(110), autoX - pad - autoSpace - Ui.Px(8), Ui.Px(22));
+            btnAutoRepair.SetBounds(autoX - Ui.Px(115), Ui.Px(109), Ui.Px(108), Ui.Px(23));
+            autoSub.SetBounds(autoX - autoSpace, Ui.Px(110), autoSpace - Ui.Px(6), Ui.Px(22));
+            tgAuto.SetBounds(autoX, Ui.Px(110), toggleW, Ui.Px(22));
 
             trayTitle.SetBounds(pad, Ui.Px(138), colW - pad * 2 - toggleW - Ui.Px(10), Ui.Px(22));
             tgTray.SetBounds(colW - pad - toggleW, Ui.Px(138), toggleW, Ui.Px(22));
@@ -3062,6 +3168,9 @@ namespace FrameForge.UI
             fpsNote.SetBounds(pad, Ui.Px(66), rightW - pad * 2, Ui.Px(40));
             int bw = Ui.Px(132), bh = Ui.Px(30);
             btnFps.SetBounds(rightW - pad - bw, fpsH - bh - Ui.Px(14), bw, bh);
+            // 两个独立入口：无样本重试不重新下载；下载失败不会替代已安装组件的采集状态。
+            int retryW = Math.Max(1, Math.Min(Ui.Px(104), rightW - pad * 2 - bw - Ui.Px(8)));
+            btnRetryFps.SetBounds(rightW - pad - bw - Ui.Px(8) - retryW, fpsH - bh - Ui.Px(14), retryW, bh);
 
             PlaceHeader(rtssCard, pad);
             // 状态行与按钮同一行,说明放到下一行,不再和按钮抢宽度。
@@ -3167,6 +3276,8 @@ namespace FrameForge.UI
         private readonly Timer brightTimer;
         private readonly Timer applyTimer;
         private int brightPending;
+        private long brightnessRoute;
+        private string iccError = "";
         // 0 = 通用,1 = 热门游戏,2 = ICC;只是分组显示,不写进设置。
         private int group;
         private const int MaxIcc = 8;
@@ -3186,11 +3297,13 @@ namespace FrameForge.UI
             mode.SetSilent(ModeIndex(host.St.FilterMode));
             mode.Changed += delegate
             {
+                Host.EndGameFilterOverride();
                 Host.St.FilterMode = mode.Selected;
                 Host.St.Save();
                 Host.ApplyFilter(true);
                 // FF-038：HDR/ACM 下系统会绕过色调调整，切到开启时明确告知一次。
-                if (Host.St.FilterMode > 0 && Sys.Filter.HdrActive) Host.Toast(I18n.T("flt.hdr"));
+                if (Host.St.FilterMode > 0 && Sys.Filter.HdrActive && Sys.Filter.StatusKey != "flt.capture.paused")
+                    Host.Toast(I18n.T("flt.hdr"));
                 UpdateNote();
             };
 
@@ -3275,7 +3388,7 @@ namespace FrameForge.UI
             iccRename.Primary = false;
             iccRename.FontPt = 8.5f;
             iccRename.Text = I18n.T("flt.icc.rename");
-            iccRename.Click += delegate { RenameIcc(Host.St.FilterIcc); };
+            iccRename.Click += delegate { RenameOrRelinkIcc(); };
 
             iccRemove = new FlatButton();
             iccRemove.Primary = false;
@@ -3318,7 +3431,12 @@ namespace FrameForge.UI
             brightTimer.Tick += delegate
             {
                 brightTimer.Stop();
-                if (!Display.TrySet(brightPending)) Host.Toast(I18n.T("flt.bright.fail"));
+                if (Display.RouteChanged(brightnessRoute)) { RefreshBrightness(); return; }
+                if (!Display.TrySet(brightPending, brightnessRoute))
+                {
+                    Host.Toast(I18n.T("flt.bright.fail"));
+                    RefreshBrightness();
+                }
             };
             sBright = new Slider();
             sBright.Label = I18n.T("flt.brightness");
@@ -3370,10 +3488,10 @@ namespace FrameForge.UI
             LayoutCards();
         }
 
-        /// <summary>切到滤镜页时把滑块同步成显示器当前亮度;不支持 DDC/CI 就禁用。</summary>
         protected override void OnVisibleChanged(EventArgs e)
         {
             base.OnVisibleChanged(e);
+            if (brightTimer == null || applyTimer == null || sBright == null) return;
             if (!Visible)
             {
                 brightTimer.Stop();
@@ -3384,12 +3502,20 @@ namespace FrameForge.UI
                 }
                 return;
             }
-
             Display.Attach(Host.Handle);
+            RefreshBrightness();
+            Refresh(null);
+        }
+
+        private void RefreshBrightness()
+        {
+            brightTimer.Stop();
             int v, lo, hi;
             bool ok = Display.TryGet(out v, out lo, out hi);
+            brightnessRoute = Display.BrightnessRoute;
             sBright.Enabled = ok;
             sBright.Label = I18n.T(ok ? "flt.brightness" : "flt.brightness.unsupported");
+            tips.SetToolTip(sBright, ok ? Display.MonitorName : I18n.T("flt.brightness.unsupported"));
             if (ok)
             {
                 sBright.Min = lo;
@@ -3398,6 +3524,21 @@ namespace FrameForge.UI
                 sBright.SetSilent(v);
             }
             sBright.Invalidate();
+        }
+
+        public override void Refresh(SysSample sample)
+        {
+            if (!Visible) return;
+            if (Display.RouteChanged(brightnessRoute)) RefreshBrightness();
+            string before = iccError;
+            UpdateIcc();
+            if (!string.Equals(before, iccError, StringComparison.Ordinal))
+            {
+                // A vanished profile must stop affecting the live display, not just the preview.
+                Host.ApplyFilter();
+                UpdatePreview();
+            }
+            UpdateNote();
         }
 
         private static Card NewCard()
@@ -3453,6 +3594,7 @@ namespace FrameForge.UI
         /// <summary>把预设分组里的选中项切到 idx,ICC 被顶掉时也靠它把高亮挪回去。</summary>
         private void SelectPreset(int idx)
         {
+            Host.EndGameFilterOverride();
             Host.St.FilterPreset = idx;
             for (int i = 0; i < chips.Length; i++)
             {
@@ -3465,6 +3607,7 @@ namespace FrameForge.UI
 
         private void CommitCustom()
         {
+            Host.EndGameFilterOverride();
             Host.St.FilterIntensity = sIntensity.Value;
             Host.St.FilterContrast = sContrast.Value;
             Host.St.FilterSaturation = sSat.Value;
@@ -3569,13 +3712,16 @@ namespace FrameForge.UI
         private void PickIcc(string path)
         {
             if (string.Equals(Host.St.FilterIcc, path, StringComparison.OrdinalIgnoreCase))
-            {
                 Host.St.FilterIcc = "";
-            }
             else
             {
+                string error;
+                if (Icc.Load(path, out error) == null)
+                {
+                    RelinkIcc(path);
+                    return;
+                }
                 Host.St.FilterIcc = path;
-                // 只能有一个滤镜:启用 ICC 时把预设切回「关闭」,高亮也跟着挪过去。
                 SelectPreset(0);
             }
             Host.St.Save();
@@ -3583,6 +3729,53 @@ namespace FrameForge.UI
             UpdatePreview();
             UpdateIcc();
             UpdateNote();
+        }
+
+        private void RelinkIcc(string broken)
+        {
+            if (string.IsNullOrEmpty(broken)) return;
+            using (var dlg = new OpenFileDialog())
+            {
+                dlg.Title = I18n.T("flt.icc.relink");
+                dlg.Filter = I18n.T("flt.icc.filter");
+                dlg.CheckFileExists = true;
+                if (dlg.ShowDialog(Host) != DialogResult.OK) return;
+
+                string replacement = dlg.FileName, error;
+                if (Icc.Load(replacement, out error) == null)
+                {
+                    Host.Toast(I18n.T("flt.icc.bad") + " " + error);
+                    return;
+                }
+
+                Settings.IccEntry stale = null, existing = null;
+                foreach (Settings.IccEntry entry in Host.St.IccList)
+                {
+                    if (string.Equals(entry.Path, broken, StringComparison.OrdinalIgnoreCase)) stale = entry;
+                    if (string.Equals(entry.Path, replacement, StringComparison.OrdinalIgnoreCase)) existing = entry;
+                }
+                if (stale == null) return;
+                if (existing == null || existing == stale) stale.Path = replacement;
+                // If it was imported before, select that entry instead of creating a duplicate.
+                Host.St.FilterIcc = replacement;
+                SelectPreset(0);
+                Host.St.Save();
+                Host.ApplyFilter();
+                UpdatePreview();
+                RebuildIccChips();
+                UpdateIcc();
+                UpdateNote();
+                LayoutCards();
+            }
+        }
+
+        private void RenameOrRelinkIcc()
+        {
+            string path = Host.St.FilterIcc;
+            if (string.IsNullOrEmpty(path)) return;
+            string error;
+            if (Icc.Load(path, out error) == null) RelinkIcc(path);
+            else RenameIcc(path);
         }
 
         private void RemoveIcc()
@@ -3662,15 +3855,23 @@ namespace FrameForge.UI
 
         private void UpdateIcc()
         {
+            bool selected = !string.IsNullOrEmpty(Host.St.FilterIcc);
+            string error = "";
+            bool usable = selected && Icc.Load(Host.St.FilterIcc, out error) != null;
+            iccError = selected && !usable ? error : "";
             for (int i = 0; i < iccChips.Count && i < Host.St.IccList.Count; i++)
             {
-                bool on = string.Equals(Host.St.IccList[i].Path, Host.St.FilterIcc, StringComparison.OrdinalIgnoreCase);
-                if (iccChips[i].Selected == on) continue;
+                bool chosen = string.Equals(Host.St.IccList[i].Path, Host.St.FilterIcc, StringComparison.OrdinalIgnoreCase);
+                bool on = chosen && usable;
+                string label = Host.St.IccList[i].Name + (chosen && !usable ? " !" : "");
+                if (iccChips[i].Selected == on && iccChips[i].Text == label) continue;
                 iccChips[i].Selected = on;
+                iccChips[i].Text = label;
                 iccChips[i].Invalidate();
             }
-            iccRemove.Enabled = !string.IsNullOrEmpty(Host.St.FilterIcc);
-            iccRename.Enabled = !string.IsNullOrEmpty(Host.St.FilterIcc);
+            iccRemove.Enabled = selected;
+            iccRename.Enabled = selected;
+            iccRename.Text = I18n.T(selected && !usable ? "flt.icc.relink" : "flt.icc.rename");
             iccCount.Text = I18n.T("flt.icc.count", iccChips.Count, MaxIcc);
             iccCount.Visible = group == 2 && iccChips.Count > 0;
             iccRename.Visible = group == 2 && iccChips.Count > 0;
@@ -3680,11 +3881,14 @@ namespace FrameForge.UI
 
         private void UpdateNote()
         {
-            bool ok = Filter.Supported;
             bool icc = !string.IsNullOrEmpty(Host.St.FilterIcc);
-            // ICC 生效时预设不再参与计算,提示也跟着换成对应说明,免得用户以为调色是叠加的。
-            modeNote.Text = I18n.T(!ok ? "flt.unsupported" : icc ? "flt.icc.note" : "flt.note");
-            modeNote.ForeColor = ok ? Theme.Faint : Theme.Warn;
+            bool invalidIcc = !string.IsNullOrEmpty(iccError);
+            string status = Filter.StatusKey;
+            bool unsupported = status == null && !Filter.Supported;
+            string key = invalidIcc ? "flt.icc.unavailable" : status ?? (unsupported ? "flt.unsupported" : icc ? "flt.icc.note" : "flt.note");
+            modeNote.Text = I18n.T(key);
+            modeNote.ForeColor = invalidIcc || unsupported || Filter.GammaPartial
+                || (Filter.GammaRequested && !Filter.GammaActive) ? Theme.Warn : Theme.Faint;
         }
 
         protected override void OnResize(EventArgs e)
@@ -4565,12 +4769,12 @@ namespace FrameForge.UI
             }
 
             Tile(g, 0, y, tw, th, I18n.T("report.stat.cpu"), Pct(rec.CpuAvg), Pct(rec.CpuMax));
-            Tile(g, tw + gap, y, tw, th, I18n.T("report.stat.gpu"), Pct(rec.GpuAvg), Pct(rec.GpuMax));
+            Tile(g, tw + gap, y, tw, th, I18n.T(rec.GpuSystemScope ? "mon.gpu.windows" : "report.stat.gpu"), Pct(rec.GpuAvg), Pct(rec.GpuMax));
             Tile(g, (tw + gap) * 2, y, Width - (tw + gap) * 2, th, I18n.T("report.stat.temp"),
                 Temp(rec.GpuTempAvg), Temp(rec.GpuTempMax));
             y += th + gap;
             Tile(g, 0, y, tw, th, I18n.T("report.stat.ram"), Mb(rec.RamAvg), Mb(rec.RamMax));
-            Tile(g, tw + gap, y, tw, th, I18n.T("report.stat.vram"), Mb(rec.VramMax), "");
+            Tile(g, tw + gap, y, tw, th, I18n.T(rec.VramSystemScope ? "mon.vram.all" : "report.stat.vram"), rec.VramMax == 0 ? "0 MB" : Mb(rec.VramMax), "");
             Tile(g, (tw + gap) * 2, y, Width - (tw + gap) * 2, th, I18n.T("report.stat.power"), I18n.T("report.w", rec.Power.ToString("0")), "");
             y += th + Ui.Px(6);
 
@@ -4592,14 +4796,14 @@ namespace FrameForge.UI
                 Ui.Fp(6), Theme.Border, 1f);
 
             int pad = Ui.Px(14);
-            TextRenderer.DrawText(g, I18n.T("report.chart"), Theme.Bold(8.6f),
+            TextRenderer.DrawText(g, FpsChart.Caption(rec), Theme.Bold(8.6f),
                 new Rectangle(r.Left + pad, r.Top + Ui.Px(5), r.Width - pad * 2, Ui.Px(16)), Theme.Sub,
                 TextFormatFlags.Left | TextFormatFlags.NoPrefix);
 
             double[] series = FpsChart.Series(rec);
             Rectangle plot = new Rectangle(r.Left + pad, r.Top + Ui.Px(23),
                 r.Width - pad * 2, r.Height - Ui.Px(31));
-            if (series == null || series.Length < 2 || plot.Height < Ui.Px(12))
+            if (series == null || plot.Height < Ui.Px(12))
             {
                 TextRenderer.DrawText(g, I18n.T("report.chart.none"), Theme.Regular(8.2f),
                     new Rectangle(r.Left + pad, r.Top + Ui.Px(18), r.Width - pad * 2, r.Height - Ui.Px(22)),
@@ -4608,21 +4812,13 @@ namespace FrameForge.UI
                 return;
             }
 
-            double max = series[0], sum = 0;
-            for (int i = 0; i < series.Length; i++)
-            {
-                if (series[i] > max) max = series[i];
-                sum += series[i];
-            }
-            // 平均值优先用记录里的统计值,和上面的大数字保持一致,不会出现 110 / 109 打架。
-            double avg = rec.FpsAvg > 0 ? rec.FpsAvg : sum / series.Length;
-            TextRenderer.DrawText(g, I18n.T("report.chart.avg") + " " + avg.ToString("0")
+            double max = FpsChart.Peak(rec, series);
+            TextRenderer.DrawText(g, I18n.T("report.chart.avg") + " " + Num(rec.FpsAvg, "0")
                     + "      " + I18n.T("report.chart.peak") + " " + max.ToString("0"),
                 Theme.Regular(8.2f),
                 new Rectangle(r.Left + pad, r.Top + Ui.Px(5), r.Width - pad * 2, Ui.Px(16)), Theme.Faint,
                 TextFormatFlags.Right | TextFormatFlags.NoPrefix);
-
-            FpsChart.Plot(g, plot, series);
+            FpsChart.Plot(g, plot, series, rec);
         }
 
         private void Hero(Graphics g, int x, int y, int w, int h, string caption, string value, string unit)
@@ -4684,7 +4880,7 @@ namespace FrameForge.UI
         }
 
         private static string Num(double v, string f) { return v > 0 ? v.ToString(f) : I18n.T("report.none"); }
-        private static string Pct(double v) { return v > 0 ? v.ToString("0") + "%" : I18n.T("report.none"); }
+        private static string Pct(double v) { return v >= 0 ? v.ToString("0") + "%" : I18n.T("report.none"); }
         private static string Temp(double v) { return v > 0 ? v.ToString("0") + "°C" : I18n.T("report.none"); }
         private static string Mb(double v)
         {
@@ -4972,9 +5168,9 @@ namespace FrameForge.UI
         public override void Refresh(SysSample s)
         {
             // 别的页面可能改了锁定状态,这里顺手对齐徽标。
-            if (!string.Equals(list.PinName, Host.St.BoostPin, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(list.PinName, Host.PinnedGamePath(), StringComparison.OrdinalIgnoreCase))
             {
-                list.PinName = Host.St.BoostPin;
+                list.PinName = Host.PinnedGamePath();
                 SyncActions();
             }
         }
@@ -4983,11 +5179,11 @@ namespace FrameForge.UI
         {
             string keep = "";
             InstalledGame cur = list.Selected;
-            if (cur != null) keep = cur.ProcName;
+            if (cur != null) keep = cur.ExePath;
 
             InstalledGame[] all = Host.St.MyGameList();
             list.SetItems(all, keep);
-            list.PinName = Host.St.BoostPin;
+            list.PinName = Host.PinnedGamePath();
             SyncActions();
             UpdateStatus(all.Length);
         }
@@ -5000,8 +5196,8 @@ namespace FrameForge.UI
             delBtn.Enabled = g != null;
             optBtn.Enabled = g != null;
 
-            bool on = g != null && g.ProcName.Length > 0
-                && string.Equals(Host.St.BoostPin, g.ProcName, StringComparison.OrdinalIgnoreCase);
+            bool on = g != null && GameIdentity.FullPath(g.ExePath).Length > 0
+                && string.Equals(Host.PinnedGamePath(), GameIdentity.FullPath(g.ExePath), StringComparison.OrdinalIgnoreCase);
             pinBtn.Text = I18n.T(on ? "games.pinned" : "games.pin");
         }
 
@@ -5139,7 +5335,7 @@ namespace FrameForge.UI
                 try { Host.St.Save(); } catch (Exception) { }
                 Host.SyncGameLibrary();
                 Reload();
-                list.SelectProc(proc);
+                list.SelectPath(path);
                 SyncActions();
                 Host.Toast(I18n.T("games.added", name));
             }
@@ -5191,7 +5387,7 @@ namespace FrameForge.UI
         {
             InstalledGame g = list.Selected;
             if (g == null || g.ProcName.Length == 0) return;
-            Host.PinGame(g.ProcName);
+            Host.PinGame(g);
             SyncActions();
             list.Invalidate();
         }
@@ -5200,11 +5396,12 @@ namespace FrameForge.UI
         {
             InstalledGame g = list.Selected;
             if (g == null) return;
-            string proc = g.ProcName;
+            bool pinned = string.Equals(Host.PinnedGamePath(), GameIdentity.FullPath(g.ExePath), StringComparison.OrdinalIgnoreCase);
 
             // §4：移除游戏时若有专属策略，二次确认是否一并删除；默认"否"保留，便于重装后继续套用。
             bool profileRemoved = false;
-            GameProfile prof = Host.Profiles != null ? Host.Profiles.Find(g.ProcName, g.Name) : null;
+            GameProfile prof = Host.Profiles != null
+                ? Host.Profiles.FindForGame(g.ProcName, g.ExePath, g.Name, Host.St.MyGameList()) : null;
             if (prof != null)
             {
                 DialogResult ask = MessageBox.Show(this,
@@ -5213,13 +5410,12 @@ namespace FrameForge.UI
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
                 if (ask == DialogResult.Yes)
                 {
-                    Host.Profiles.RemoveAll(g.ProcName, g.Name);
-                    profileRemoved = true;
+                    profileRemoved = Host.Profiles.RemoveForGame(g.ProcName, g.ExePath, g.Name, Host.St.MyGameList());
                 }
             }
 
             if (!Host.St.RemoveMyGame(g.ExePath)) return;
-            if (string.Equals(Host.St.BoostPin, proc, StringComparison.OrdinalIgnoreCase)) Host.St.BoostPin = "";
+            if (pinned) Host.St.BoostPin = "";
             Host.SaveSettingsSoon();
             Host.SyncGameLibrary();
             if (profileRemoved) Host.SyncProfileChanged(); else Reload();
@@ -5270,19 +5466,19 @@ namespace FrameForge.UI
         private GameProfile ProfileOf(InstalledGame g)
         {
             return g != null && host != null && host.Profiles != null
-                ? host.Profiles.Find(g.ProcName, g.ExePath, g.Name) : null;
+                ? host.Profiles.FindForGame(g.ProcName, g.ExePath, g.Name, items) : null;
         }
 
         /// <summary>换一批数据,尽量把选中项留在原来那一款上。</summary>
-        public void SetItems(InstalledGame[] arr, string keepProc)
+        public void SetItems(InstalledGame[] arr, string keepPath)
         {
             items = arr ?? new InstalledGame[0];
             int idx = -1;
-            if (!string.IsNullOrEmpty(keepProc))
+            if (!string.IsNullOrEmpty(keepPath))
             {
                 for (int i = 0; i < items.Length; i++)
                 {
-                    if (string.Equals(items[i].ProcName, keepProc, StringComparison.OrdinalIgnoreCase))
+                    if (string.Equals(items[i].ExePath, keepPath, StringComparison.OrdinalIgnoreCase))
                     {
                         idx = i;
                         break;
@@ -5296,12 +5492,12 @@ namespace FrameForge.UI
             Invalidate();
         }
 
-        public void SelectProc(string proc)
+        public void SelectPath(string path)
         {
-            if (string.IsNullOrEmpty(proc)) return;
+            if (string.IsNullOrEmpty(path)) return;
             for (int i = 0; i < items.Length; i++)
             {
-                if (!string.Equals(items[i].ProcName, proc, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!string.Equals(items[i].ExePath, path, StringComparison.OrdinalIgnoreCase)) continue;
                 sel = i;
                 EnsureVisible();
                 Invalidate();
@@ -5321,8 +5517,7 @@ namespace FrameForge.UI
 
         private bool IsPinned(InstalledGame g)
         {
-            return g != null && g.ProcName.Length > 0
-                && string.Equals(pinName, g.ProcName, StringComparison.OrdinalIgnoreCase);
+            return g != null && pinName.Length > 0 && GameIdentity.FullPath(g.ExePath) == pinName;
         }
 
         private static string SourceLabel(string src)

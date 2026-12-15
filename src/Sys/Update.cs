@@ -3,7 +3,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
-using System.Security.Cryptography;
+using System.Reflection;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -102,9 +102,10 @@ namespace FrameForge.Sys
             }
 
             string tag = json.Length > 0 ? Fix(Field(json, "tag_name")).Trim() : "";
-            if (tag.Length > 0)
+            Version tagVersion;
+            if (TryVersion(tag, out tagVersion))
             {
-                string url = Fix(Field(json, "html_url"));
+                string url = "https://github.com/" + Repo + "/releases/tag/" + Uri.EscapeDataString(tag);
                 lock (Gate)
                 {
                     latestTag = tag.TrimStart('v', 'V');
@@ -116,7 +117,8 @@ namespace FrameForge.Sys
             }
 
             string htmlTag = LatestTagFromRedirect();
-            if (htmlTag.Length == 0)
+            Version redirectVersion;
+            if (!TryVersion(htmlTag, out redirectVersion))
                 throw new Exception(apiError.Length > 0 ? apiError : "release lookup failed");
 
             lock (Gate)
@@ -140,21 +142,25 @@ namespace FrameForge.Sys
                 req.AllowAutoRedirect = false;
                 req.Timeout = 8000;
                 req.ReadWriteTimeout = 8000;
-                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse()) { }
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse()) return TagFromRedirect(resp);
             }
             catch (WebException we)
             {
-                HttpWebResponse resp = we.Response as HttpWebResponse;
-                if (resp == null) return "";
-                if ((int)resp.StatusCode >= 300 && (int)resp.StatusCode < 400)
-                {
-                    string loc = resp.Headers["Location"] ?? "";
-                    int i = loc.IndexOf("/releases/tag/", StringComparison.OrdinalIgnoreCase);
-                    if (i >= 0) return loc.Substring(i + "/releases/tag/".Length).Trim('/');
-                }
+                using (HttpWebResponse resp = we.Response as HttpWebResponse) return TagFromRedirect(resp);
             }
-            catch (Exception) { }
-            return "";
+            catch (Exception) { return ""; }
+        }
+
+        private static string TagFromRedirect(HttpWebResponse resp)
+        {
+            if (resp == null || (int)resp.StatusCode < 300 || (int)resp.StatusCode >= 400) return "";
+            Uri url;
+            if (!Uri.TryCreate(new Uri(FallbackUrl), resp.Headers["Location"] ?? "", out url)
+                || url.Scheme != Uri.UriSchemeHttps || !string.Equals(url.Host, "github.com", StringComparison.OrdinalIgnoreCase))
+                return "";
+            string prefix = "/" + Repo + "/releases/tag/";
+            if (!url.AbsolutePath.StartsWith(prefix, StringComparison.Ordinal)) return "";
+            return Uri.UnescapeDataString(url.AbsolutePath.Substring(prefix.Length).Trim('/'));
         }
 
         public static void OpenDownloadPage()
@@ -166,10 +172,10 @@ namespace FrameForge.Sys
         }
 
         /// <summary>
-        /// 下载新版 exe,用发布里的 .sha256 校验,再交给一个等待本进程退出的脚本替换并重启。
-        /// 返回空字符串表示脚本已启动;否则返回给用户看的原因。必须在后台线程调用。
+        /// 下载并验证新版 EXE，再交给等待本进程正常退出的原子替换助手。
+        /// 返回空字符串表示助手已确认接管；否则返回错误。必须在后台线程调用。
         /// </summary>
-        public static string DownloadAndInstall(Action<int> progress)
+        public static string DownloadAndInstall(Action<int> progress, string approvedTag)
         {
             // 随机文件名:固定的 %TEMP%\FrameForge.update.exe 可被本地程序预放置/替换。
             string tmp = Path.Combine(Path.GetTempPath(),
@@ -178,14 +184,19 @@ namespace FrameForge.Sys
             {
                 string currentExeUrl;
                 string currentShaUrl;
+                string tag;
                 lock (Gate)
                 {
                     currentExeUrl = exeUrl;
                     currentShaUrl = shaUrl;
+                    tag = latestTag;
                 }
+                if (!SameVersion(tag, approvedTag) || Compare(tag, CurrentVersion) <= 0)
+                    return I18n.T("upd.err.ver", tag);
                 if (currentExeUrl.Length == 0) return I18n.T("upd.err.asset");
                 if (currentShaUrl.Length == 0) return I18n.T("upd.err.sha");
-                if (!Trusted(currentExeUrl) || !Trusted(currentShaUrl)) return I18n.T("upd.err.url");
+                if (!TrustedAsset(currentExeUrl, tag, "FrameForge.exe")
+                    || !TrustedAsset(currentShaUrl, tag, "FrameForge.exe.sha256")) return I18n.T("upd.err.url");
 
                 TryEnableTls12();
                 string want = FirstHash(Get(currentShaUrl));
@@ -194,40 +205,36 @@ namespace FrameForge.Sys
                 if (progress != null) progress(0);
                 DownloadFile(currentExeUrl, tmp, progress);
 
-                if (!string.Equals(HashFile(tmp), want, StringComparison.OrdinalIgnoreCase))
-                {
-                    try { File.Delete(tmp); } catch (Exception) { }
+                if (!string.Equals(UpdateInstaller.Hash(tmp), want, StringComparison.OrdinalIgnoreCase))
                     return I18n.T("upd.err.hash");
-                }
 
-                // 属性页的版本必须真的换新；历史上出现过界面 1.7.0、文件属性仍 1.6.5 的包。
-                string fileVer = "";
-                try { fileVer = FileVersionInfo.GetVersionInfo(tmp).FileVersion ?? ""; } catch (Exception) { }
-                if (fileVer.Length > 0 && !SameVersion(fileVer, LatestTag))
-                {
-                    try { File.Delete(tmp); } catch (Exception) { }
-                    return I18n.T("upd.err.ver", fileVer);
-                }
+                string fileVer;
+                if (!PackageMatches(tmp, tag, out fileVer)) return I18n.T("upd.err.ver", fileVer);
+                string exe = Process.GetCurrentProcess().MainModule.FileName;
+                if (FpsEngine.HasTrustedSignature(exe)
+                    && (!FpsEngine.HasTrustedSignature(tmp) || !SamePublisher(exe, tmp))) return I18n.T("err.sign");
 
                 string err;
-                return LaunchInstaller(tmp, want, out err) ? "" : err;
+                return UpdateInstaller.Launch(tmp, tag, want, out err) ? "" : err;
             }
             catch (Exception ex)
             {
-                Log.Write("update install failed: " + ex.Message);
-                try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception) { }
+                Log.Warn("update install failed: " + ex.Message);
                 return ex.Message;
             }
+            finally { try { File.Delete(tmp); } catch { } }
         }
 
-        /// <summary>只信任 GitHub 的 https 地址,避免被改过的更新地址骗去下别的程序。</summary>
-        private static bool Trusted(string url)
+        private static bool TrustedAsset(string url, string tag, string name)
         {
             Uri u;
-            if (!Uri.TryCreate(url, UriKind.Absolute, out u)) return false;
-            if (u.Scheme != Uri.UriSchemeHttps) return false;
-            return string.Equals(u.Host, "github.com", StringComparison.OrdinalIgnoreCase)
-                || u.Host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase);
+            if (!Uri.TryCreate(url, UriKind.Absolute, out u) || u.Scheme != Uri.UriSchemeHttps
+                || !u.IsDefaultPort || u.UserInfo.Length != 0
+                || !string.Equals(u.Host, "github.com", StringComparison.OrdinalIgnoreCase)) return false;
+            string[] fields = u.AbsolutePath.Split('/');
+            return fields.Length == 7 && fields[0] == "" && fields[1] == "caijun-1" && fields[2] == "frameforge"
+                && fields[3] == "releases" && fields[4] == "download" && fields[6] == name
+                && SameVersion(fields[5], tag);
         }
 
         private static void DownloadFile(string url, string path, Action<int> progress)
@@ -261,135 +268,72 @@ namespace FrameForge.Sys
             throw last;
         }
 
-        /// <summary>安装目录必须可写,否则脚本会静默复制失败、重启旧版。</summary>
-        private static bool CanWrite(string dir)
-        {
-            try
-            {
-                string probe = Path.Combine(dir, ".ff_write_" + Guid.NewGuid().ToString("N") + ".tmp");
-                using (var fs = new FileStream(probe, FileMode.CreateNew, FileAccess.Write,
-                    FileShare.None, 1, FileOptions.DeleteOnClose)) { }
-                return true;
-            }
-            catch (Exception) { return false; }
-        }
-
-        private static string HashFile(string path)
-        {
-            using (SHA256 sha = SHA256.Create())
-            using (FileStream fs = File.OpenRead(path))
-                return Hex(sha.ComputeHash(fs));
-        }
-
-        private static string Hex(byte[] data)
-        {
-            var sb = new StringBuilder(data.Length * 2);
-            for (int i = 0; i < data.Length; i++)
-                sb.Append(data[i].ToString("x2", CultureInfo.InvariantCulture));
-            return sb.ToString();
-        }
-
-        /// <summary>校验文件里既有纯 hash,也有「hash  文件名」两种写法,取前 64 位十六进制。</summary>
+        // Accept the two release guide formats, not a 64-hex substring in an error response.
         private static string FirstHash(string text)
         {
-            Match m = Regex.Match(text ?? "", "[0-9a-fA-F]{64}");
-            return m.Success ? m.Value.ToLowerInvariant() : "";
+            Match m = Regex.Match(text ?? "", @"\A\s*([0-9a-fA-F]{64})(?:[ \t]+\*?FrameForge\.exe)?[ \t\r\n]*\z",
+                RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+            return m.Success ? m.Groups[1].Value.ToLowerInvariant() : "";
         }
 
-        /// <summary>只比前三段,兼容 1.7.0 与文件属性里的 1.7.0.0。</summary>
-        private static bool SameVersion(string fileVer, string tag)
+        internal static bool IsHash(string text)
         {
-            string a = VersionKey(fileVer), b = VersionKey(tag);
-            return a.Length > 0 && b.Length > 0 && a == b;
+            return text != null && Regex.IsMatch(text, @"\A[0-9a-fA-F]{64}\z", RegexOptions.CultureInvariant);
         }
 
-        private static string VersionKey(string s)
+        // 1.7.4 and 1.7.4.0 are the same release. Never discard a nonzero revision,
+        // and don't treat missing, prerelease, or malformed metadata as a valid binary.
+        private static bool TryVersion(string text, out Version parsed)
         {
-            if (string.IsNullOrEmpty(s)) return "";
-            s = s.Trim().TrimStart('v', 'V');
-            string[] parts = s.Split('.');
-            string r = "";
-            for (int i = 0; i < parts.Length && i < 3; i++)
-            {
-                int n;
-                if (!int.TryParse(parts[i], out n)) return "";
-                if (i > 0) r += ".";
-                r += n.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            }
-            return r;
+            parsed = null;
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            text = text.Trim();
+            if (text[0] == 'v' || text[0] == 'V') text = text.Substring(1);
+            string[] parts = text.Split('.');
+            if (parts.Length < 3 || parts.Length > 4) return false;
+            var fields = new int[4];
+            for (int i = 0; i < parts.Length; i++)
+                if (!int.TryParse(parts[i], NumberStyles.None, CultureInfo.InvariantCulture, out fields[i]) || fields[i] > 65535)
+                    return false;
+            parsed = new Version(fields[0], fields[1], fields[2], fields[3]);
+            return true;
         }
 
-        /// <summary>写一个临时脚本:等本进程退出 -> 覆盖 exe -> 启动新版,失败时保留旧版。</summary>
-        private static bool LaunchInstaller(string file, string wantHash, out string error)
+        private static bool SameVersion(string left, string right)
         {
-            error = "";
+            Version a, b;
+            return TryVersion(left, out a) && TryVersion(right, out b) && a.Equals(b);
+        }
+
+        internal static bool PackageMatches(string path, string tag, out string found)
+        {
+            found = "";
             try
             {
-                // 校验完成到脚本真正复制之间还有一个窗口:启动前再算一次哈希。
-                if (!string.Equals(HashFile(file), wantHash, StringComparison.OrdinalIgnoreCase))
-                {
-                    try { File.Delete(file); } catch (Exception) { }
-                    error = I18n.T("upd.err.hash");
-                    return false;
-                }
-
-                int pid = Process.GetCurrentProcess().Id;
-                string exe = Native.ProcessPath(pid);
-                if (exe.Length == 0) exe = Process.GetCurrentProcess().MainModule.FileName;
-                string exeDir = Path.GetDirectoryName(exe);
-                if (exeDir.Length > 0 && !CanWrite(exeDir))
-                {
-                    try { File.Delete(file); } catch (Exception) { }
-                    error = I18n.T("upd.err.perm");
-                    return false;
-                }
-                // 如果当前程序本身是签名发布的,新包也必须通过同样的签名链与同发布者校验。
-                // 未签名构建(本地 csc 编译)不做此要求,否则自更新会被自己拦住。
-                if (FpsEngine.HasTrustedSignature(exe))
-                {
-                    if (!FpsEngine.HasTrustedSignature(file) || !SamePublisher(exe, file))
-                    {
-                        try { File.Delete(file); } catch (Exception) { }
-                        error = I18n.T("err.sign");
-                        return false;
-                    }
-                }
-                string script = Path.Combine(Path.GetTempPath(),
-                    "frameforge_update_" + Guid.NewGuid().ToString("N") + ".cmd");
-
-                var sb = new StringBuilder();
-                sb.AppendLine("@echo off");
-                sb.AppendLine("setlocal enableextensions");
-                sb.AppendLine("for /l %%i in (1,1,150) do (");
-                sb.AppendLine("  tasklist /fi \"PID eq " + pid + "\" 2>nul | find \"" + pid + "\" >nul");
-                sb.AppendLine("  if errorlevel 1 goto copy");
-                sb.AppendLine("  ping -n 2 127.0.0.1 >nul");
-                sb.AppendLine(")");
-                sb.AppendLine(":copy");
-                sb.AppendLine("for /l %%i in (1,1,30) do (");
-                sb.AppendLine("  copy /y \"" + file + "\" \"" + exe + "\" >nul 2>&1");
-                sb.AppendLine("  if not errorlevel 1 goto run");
-                sb.AppendLine("  ping -n 2 127.0.0.1 >nul");
-                sb.AppendLine(")");
-                sb.AppendLine(":run");
-                sb.AppendLine("start \"\" \"" + exe + "\"");
-                sb.AppendLine("del \"%~f0\"");
-                using (var fs = new FileStream(script, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                using (var sw = new StreamWriter(fs, Encoding.Default))
-                    sw.Write(sb.ToString());
-
-                var psi = new ProcessStartInfo(Native.System32("cmd.exe"), "/c \"\"" + script + "\"\"");
-                psi.CreateNoWindow = true;
-                psi.UseShellExecute = false;
-                psi.WindowStyle = ProcessWindowStyle.Hidden;
-                Process.Start(psi);
-                return true;
+                FileVersionInfo info = FileVersionInfo.GetVersionInfo(path);
+                Version assembly = AssemblyName.GetAssemblyName(path).Version;
+                found = (info.FileVersion ?? "?") + " / " + (info.ProductVersion ?? "?")
+                    + " / " + (assembly == null ? "?" : assembly.ToString());
+                return assembly != null && SameVersion(assembly.ToString(), tag)
+                    && SameVersion(info.FileVersion, tag) && SameVersion(info.ProductVersion, tag);
             }
-            catch (Exception ex)
-            {
-                error = ex.Message;
-                return false;
-            }
+            catch (Exception ex) { found = ex.Message; return false; }
+        }
+
+        internal static bool SelfTestVersion(out string note)
+        {
+            string path = typeof(UpdateCheck).Assembly.Location;
+            string found;
+            string hash = new string('a', 64);
+            bool ok = SameVersion("1.7.4.0", "v1.7.4") && !SameVersion("1.7.4.1", "1.7.4.2")
+                && !SameVersion("1.7.4.1", "1.7.4") && !SameVersion(null, "1.7.4")
+                && !SameVersion("1.7.4.0-beta", "1.7.4")
+                && PackageMatches(path, CurrentVersion, out found)
+                && !PackageMatches(path, "1.7.4.99", out found)
+                && FirstHash(hash + "  FrameForge.exe\r\n") == hash && FirstHash(hash + "\n") == hash
+                && FirstHash("error " + hash).Length == 0;
+            note = "four-component normalization, strict release SHA, verified assembly/file/product metadata";
+            return ok;
         }
 
         private static bool SamePublisher(string exe, string file)
@@ -418,25 +362,12 @@ namespace FrameForge.Sys
             return m.Success ? Fix(m.Groups[1].Value) : "";
         }
 
-        /// <summary>比较 a.b.c 形式的主版本号,a 更大返回正数。</summary>
-        public static int Compare(string a, string b)
+        /// <summary>比较完整的数字版本；三段按末位 .0 标准化。</summary>
+        public static int Compare(string left, string right)
         {
-            string[] x = (a ?? "").Split('.');
-            string[] y = (b ?? "").Split('.');
-            int n = Math.Max(x.Length, y.Length);
-            for (int i = 0; i < n; i++)
-            {
-                int xi = i < x.Length ? Num(x[i]) : 0;
-                int yi = i < y.Length ? Num(y[i]) : 0;
-                if (xi != yi) return xi > yi ? 1 : -1;
-            }
-            return 0;
-        }
-
-        private static int Num(string s)
-        {
-            int v;
-            return int.TryParse(s.Trim(), out v) ? v : 0;
+            Version a, b;
+            if (!TryVersion(left, out a) || !TryVersion(right, out b)) return 0;
+            return a.CompareTo(b);
         }
 
         private static string Get(string url)

@@ -13,12 +13,12 @@
   <img src="https://img.shields.io/badge/.NET%20Framework-4.8-512BD4" alt=".NET Framework 4.8">
   <img src="https://img.shields.io/badge/size-7%20MB-brightgreen" alt="size 7 MB">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
-  <img src="https://img.shields.io/badge/source-1.7.3-orange" alt="Source v1.7.3">
+  <img src="https://img.shields.io/badge/source-1.7.4-orange" alt="Source v1.7.4">
 </p>
 
-<p align="center"><a href="https://github.com/caijun-1/frameforge/releases/latest">下载已发布版本</a> · <a href="https://caijun-1.github.io/frameforge/">项目主页</a> · <a href="#为什么选择-frameforge">对比优势</a> · <a href="README.en.md">English</a></p>
+<p align="center"><a href="https://github.com/caijun-1/frameforge/releases/latest">下载最新版 (v1.7.4)</a> · <a href="https://caijun-1.github.io/frameforge/">项目主页</a> · <a href="#为什么选择-frameforge">对比优势</a> · <a href="README.en.md">English</a></p>
 
-<p align="center"><img src="docs/social-preview.zh-CN.png" width="840" alt="FrameForge v1.7.3"></p>
+<p align="center"><img src="docs/social-preview.zh-CN.png" width="840" alt="FrameForge v1.7.4"></p>
 
 ---
 
@@ -308,6 +308,15 @@ frameforge/
 - 仅支持 Windows；Linux / macOS 不在计划内。
 
 ## 更新日志
+
+### v1.7.4
+
+> [完整说明](docs/release-notes/v1.7.4.md) · 让帧率显示更可靠，让异常退出和更新失败更容易恢复。
+
+- 改进 PresentMon 采集、状态与换局显示。
+- 加速前检查恢复日志保存；区分恢复完成、未决和不可读记录。
+- 保护无法读取的设置，更新器验证完整版本与哈希并可回退。
+- 优化滤镜、亮度、RTSS 与后台工作收尾。
 
 ### v1.7.3
 

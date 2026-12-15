@@ -56,7 +56,8 @@ namespace FrameForge.UI
                 this.host = host;
                 this.game = game;
                 // 主键统一为进程名；显示名只用于展示，并回退查找旧版按显示名保存的策略。
-                existing = host.Profiles != null ? host.Profiles.Find(game.ProcName, game.Name) : null;
+                existing = host.Profiles != null
+                    ? host.Profiles.FindForGame(game.ProcName, game.ExePath, game.Name, host.St.MyGameList()) : null;
 
                 FormBorderStyle = FormBorderStyle.None;
                 StartPosition = FormStartPosition.CenterParent;
@@ -277,7 +278,7 @@ namespace FrameForge.UI
             /// <summary>保存为该游戏策略：键名固定为小写进程名，旧显示名策略在保存时原位迁移。</summary>
             private void Save()
             {
-                string key = ProfileStore.NormalizeKey(game.ProcName);
+                string key = GameIdentity.FullPath(game.ExePath);
                 if (key.Length == 0)
                 {
                     host.Toast(I18n.T("games.opt.toast.invalid"));
@@ -285,9 +286,8 @@ namespace FrameForge.UI
                 }
                 if (host.Profiles == null) return;
 
-                string name = game.Name.Length > 0 ? game.Name : key;
-                GameProfile p = existing != null ? existing : new GameProfile();
-                p.Name = key;
+                string name = game.Name.Length > 0 ? game.Name : game.ProcName;
+                GameProfile p = existing != null ? existing.Copy() : new GameProfile();
                 p.DisplayName = name;
                 p.Priority = sw[0].Checked;
                 p.PowerPlan = sw[1].Checked;
@@ -303,8 +303,11 @@ namespace FrameForge.UI
                 p.CorePolicy = SelectedCorePolicy();
                 p.FilterPreset = filterCombo.SelectedIndex - 1;
                 p.OverlayMode = overlaySeg.Selected - 1;
-                host.Profiles.Save(p);
-                host.Profiles.RemoveLegacy(p.Name, game.Name);
+                if (!host.Profiles.SaveForGame(p, game.ProcName, game.ExePath, game.Name, host.St.MyGameList()))
+                {
+                    host.Toast(I18n.T("games.opt.toast.failed"));
+                    return;
+                }
                 host.Toast(I18n.T("games.opt.toast.saved", name));
                 DialogResult = DialogResult.OK;
                 Close();
@@ -320,7 +323,11 @@ namespace FrameForge.UI
                     MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
                 if (r != DialogResult.OK) return;
                 // 主键与残留旧显示名节一起删除，避免下次打开时策略复活。
-                host.Profiles.RemoveAll(game.ProcName, game.Name);
+                if (!host.Profiles.RemoveForGame(game.ProcName, game.ExePath, game.Name, host.St.MyGameList()))
+                {
+                    host.Toast(I18n.T("games.opt.toast.failed"));
+                    return;
+                }
                 host.Toast(I18n.T("games.opt.toast.deleted", game.Name));
                 DialogResult = DialogResult.OK;
                 Close();

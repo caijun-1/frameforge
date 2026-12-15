@@ -32,6 +32,8 @@ namespace FrameForge.Sys
     /// </summary>
     public sealed class InterruptEngine
     {
+        internal Func<string, bool, object, object, byte[], bool> BeforeApply;
+        internal void Forget() { saved.Clear(); }
         private const string EnumRoot = @"SYSTEM\CurrentControlSet\Enum\PCI";
         private const string NetClass = "4d36e972-e325-11ce-bfc1-08002be10318";
         private const int PolicySpecifiedProcessors = 4;
@@ -131,17 +133,21 @@ namespace FrameForge.Sys
                 try
                 {
                     string apPath = EnumRoot + "\\" + devs[i].Key + @"\Device Parameters\Interrupt Management\Affinity Policy";
-                    bool existed = true;
-                    using (RegistryKey ap = Registry.LocalMachine.OpenSubKey(apPath, true))
+                    bool existed;
+                    object oldPolicy, oldMask;
+                    using (RegistryKey ap = Registry.LocalMachine.OpenSubKey(apPath, false))
                     {
-                        if (ap == null) existed = false;
+                        existed = ap != null;
+                        oldPolicy = ap == null ? null : ap.GetValue("DevicePolicy");
+                        oldMask = ap == null ? null : ap.GetValue("AssignmentSetOverride");
+                        if (oldPolicy != null && (!(oldPolicy is int) || ap.GetValueKind("DevicePolicy") != RegistryValueKind.DWord)) continue;
+                        if (oldMask != null && (!(oldMask is byte[]) || ap.GetValueKind("AssignmentSetOverride") != RegistryValueKind.Binary)) continue;
                     }
+                    if (BeforeApply != null && !BeforeApply(apPath, existed, oldPolicy, oldMask, bytes)) continue;
                     using (RegistryKey ap = Registry.LocalMachine.OpenSubKey(apPath, true)
                         ?? Registry.LocalMachine.CreateSubKey(apPath))
                     {
                         if (ap == null) continue;
-                        object oldPolicy = ap.GetValue("DevicePolicy");
-                        object oldMask = ap.GetValue("AssignmentSetOverride");
                         saved.Add(new IrqSaved
                         {
                             Path = apPath,

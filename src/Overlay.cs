@@ -221,7 +221,6 @@ namespace FrameForge
         private int graphCount;
         private float graphAvgMs;
 
-        private bool toastActive;
         private string toastTitle = "";
         private string toastDetail = "";
         private Color toastAccent = Color.Empty;
@@ -230,7 +229,35 @@ namespace FrameForge
         private bool moving;
         // 用户是否打开了叠加层。窗口被隐藏(内容清空、被游戏压掉)后靠它自愈显示,
         // 否则 Hide 之后没有任何东西会把窗口叫回来,开关看着还是"开"的却永远不出现。
-        private bool wanted;
+        private readonly OutputIntent output = new OutputIntent();
+        private bool usingRtss;
+
+        private sealed class OutputIntent
+        {
+            public bool Wanted, Capture, Toast;
+            public bool AllowHud { get { return Wanted && !Capture; } }
+            public bool AllowToast { get { return !Capture; } }
+        }
+
+        internal static bool SelfTestOutputGate()
+        {
+            var x = new OutputIntent();
+            if (x.AllowHud || !x.AllowToast) return false;
+            x.Wanted = true;
+            if (!x.AllowHud) return false;
+            x.Capture = true;
+            if (x.AllowHud || x.AllowToast || !x.Wanted) return false;
+            x.Capture = false;
+            if (!x.AllowHud) return false;
+            x.Capture = true;
+            x.Wanted = false;
+            x.Capture = false;
+            x.Toast = true;
+            if (x.AllowHud || !x.AllowToast) return false;
+            x.Toast = false;
+            return !x.AllowHud;
+        }
+        public bool RtssPublicationFailed { get; private set; }
         private DateTime nextTopmost = DateTime.MinValue;
         private Rectangle lastWa = Rectangle.Empty;
         // 上次画上去的内容。数值没变就不重画:UpdateLayeredWindow 每次都会让 DWM
@@ -342,8 +369,15 @@ namespace FrameForge
 
         public void Start()
         {
-            wanted = true;
-            if (!Visible) { upFrom = DateTime.Now; lastFrame.Clear(); Show(); }
+            if (!output.Wanted) upFrom = DateTime.Now;
+            output.Wanted = true;
+            ResumeWanted();
+        }
+
+        private void ResumeWanted()
+        {
+            if (!output.AllowHud || IsDisposed) return;
+            if (!IsHandleCreated) CreateHandle();
             ApplyInputMode();
             Render();
             timer.Start();
@@ -351,9 +385,26 @@ namespace FrameForge
 
         public void Stop()
         {
-            wanted = false;
+            output.Wanted = false;
+            Park();
+        }
+
+        /// <summary>截图只暂时抑制输出，不更改用户开关或可见条件；解除后才恢复。</summary>
+        public void SetCaptureSuppressed(bool suppressed)
+        {
+            if (output.Capture == suppressed || IsDisposed) return;
+            output.Capture = suppressed;
+            if (suppressed) Park();
+            else ResumeWanted();
+        }
+
+        private void Park()
+        {
+            output.Toast = false;
             timer.Stop();
-            // 自己关了叠加层,RTSS 那边的文字也要撤掉,别在游戏里留一行孤儿数据。
+            lastFrame.Clear();
+            RtssPublicationFailed = false;
+            usingRtss = false;
             Rtss.Clear();
             if (Visible) Hide();
         }
@@ -388,7 +439,7 @@ namespace FrameForge
         /// <summary>在游戏顶部角落弹出短暂的电竞风格 OSD 提示（不抢焦点、鼠标穿透）。</summary>
         public void ShowOsdToast(string title, string detail, Color accent, int durationMs)
         {
-            if (st == null || !st.InGameOsdToast || IsDisposed) return;
+            if (st == null || !st.InGameOsdToast || IsDisposed || !output.AllowToast) return;
             if (InvokeRequired)
             {
                 try
@@ -407,7 +458,7 @@ namespace FrameForge
             toastDetail = detail ?? "";
             toastAccent = accent.A > 0 ? accent : OverlayPalette.FromSettings(st).Accent;
             toastUntil = DateTime.UtcNow.AddMilliseconds(dur);
-            toastActive = true;
+            output.Toast = true;
             lastFrame.Clear();
 
             if (!Visible)
@@ -429,7 +480,7 @@ namespace FrameForge
         {
             if (!IsHandleCreated) return;
             int ex = Native.GetWindowLong(Handle, Native.GWL_EXSTYLE);
-            if (st.OverlayLocked) ex |= Native.WS_EX_TRANSPARENT;
+            if (st.OverlayLocked || output.Toast) ex |= Native.WS_EX_TRANSPARENT;
             else ex &= ~Native.WS_EX_TRANSPARENT;
             Native.SetWindowLong(Handle, Native.GWL_EXSTYLE, ex);
         }
@@ -529,7 +580,7 @@ namespace FrameForge
             try
             {
                 uint flags = Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE;
-                if (wanted || toastActive) flags |= Native.SWP_SHOWWINDOW;
+                if (output.Wanted || output.Toast) flags |= Native.SWP_SHOWWINDOW;
                 Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, flags);
             }
             catch { }
@@ -659,7 +710,7 @@ namespace FrameForge
 
         private void Render()
         {
-            if (!IsHandleCreated) return;
+            if (output.Capture || !IsHandleCreated) return;
             try
             {
                 double dpi = 96;
@@ -668,25 +719,27 @@ namespace FrameForge
                 if (k < 0.6f) k = 0.6f;
                 if (k > 2.4f) k = 2.4f;
 
-                if (toastActive)
+                if (output.Toast)
                 {
                     if (DateTime.UtcNow >= toastUntil)
                     {
-                        toastActive = false;
+                        output.Toast = false;
                         lastFrame.Clear();
                         ApplyInputMode();
-                        if (!wanted)
-                        {
-                            if (Visible) Hide();
-                            if (!st.RtssOsd) timer.Stop();
-                            return;
-                        }
                     }
                     else
                     {
                         RenderToast(k);
                         return;
                     }
+                }
+
+                // 刚关掉叠加层时可以显示一次短提示，但它结束后不能重新启动 HUD 或 RTSS。
+                if (!output.AllowHud)
+                {
+                    if (Visible) Hide();
+                    timer.Stop();
+                    return;
                 }
 
                 if (fpsEngine != null)
@@ -707,17 +760,26 @@ namespace FrameForge
                 bool miniData = st.ShowFps || st.ShowLow || st.ShowGpuTemp;
                 bool hasData = style == "mini" ? miniData : rows.Count > 0;
 
-                if (st.RtssOsd && Rtss.Running)
+                // 共享内存在线不代表自己的槽真的写成功；失败时仍画窗口版 HUD。
+                bool tryRtss = st.RtssOsd && rows.Count > 0;
+                bool accepted = tryRtss && Rtss.TryPush(RtssText(st, rows, skin));
+                RtssPublicationFailed = tryRtss && !accepted && Rtss.Running;
+                if (accepted)
                 {
-                    Rtss.Push(rows.Count > 0 ? RtssText(st, rows, skin) : "");
+                    usingRtss = true;
                     lastFrame.Clear();
                     if (Visible) Hide();
                     return;
                 }
+                if (usingRtss)
+                {
+                    usingRtss = false;
+                    Rtss.Clear();
+                }
 
                 if (!hasData) { lastFrame.Clear(); if (Visible) Hide(); return; }
 
-                if (wanted && !Visible)
+                if (output.Wanted && !Visible)
                 {
                     lastFrame.Clear();
                     try { Show(); }
@@ -2159,6 +2221,7 @@ namespace FrameForge
             if (disposing)
             {
                 try { timer.Stop(); timer.Dispose(); } catch { }
+                if (usingRtss) Rtss.Clear();
                 ReleaseDib();
                 ReleaseCanvas();
                 ReleaseProbe();

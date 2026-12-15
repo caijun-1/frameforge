@@ -55,6 +55,8 @@ namespace FrameForge.Sys
         private int gamePid = -1;
         private string gameName = "";
         private int mode;
+        internal Func<int, string, long, long, bool> BeforeMask;
+        internal Func<int, string, uint[], uint[], bool> BeforeCpuSets;
 
         /// <summary>0 = 未生效,1 = 软亲和(CPU Sets),2 = 硬亲和(亲和掩码)。</summary>
         public int Mode { get { return mode; } }
@@ -135,7 +137,10 @@ namespace FrameForge.Sys
 
                 // 软亲和优先:只改默认 CPU Sets,不动其它进程,也不需要管理员权限。
                 uint[] ids = CpuTopology.SetIdsForMask(usable);
-                bool soft = ids.Length > 0 && Native.SetProcessDefaultCpuSets(h, ids, (uint)ids.Length);
+                uint[] oldIds;
+                bool soft = ids.Length > 0 && BoostJournal.ReadCpuSets(h, out oldIds)
+                    && (BeforeCpuSets == null || BeforeCpuSets(pid, name, oldIds, ids))
+                    && Native.SetProcessDefaultCpuSets(h, ids, (uint)ids.Length);
                 if (soft)
                 {
                     // 回读一次,确认默认集合真的落进去了;没落进去就走硬亲和。
@@ -156,7 +161,8 @@ namespace FrameForge.Sys
                 }
 
                 // 老系统或接口被拒:退回亲和掩码,再挪走其它进程。
-                if (!Native.SetProcessAffinityMask(h, new IntPtr(usable)))
+                if ((BeforeMask != null && !BeforeMask(pid, name, originalGameMask, usable))
+                    || !Native.SetProcessAffinityMask(h, new IntPtr(usable)))
                 {
                     r.Error = "set";
                     gamePid = -1;
@@ -210,6 +216,7 @@ namespace FrameForge.Sys
 
                         long target = cur & ~gameMask;
                         if (target == 0 || target == cur) continue;
+                        if (BeforeMask != null && !BeforeMask(p.Id, name, cur, target)) continue;
                         if (!Native.SetProcessAffinityMask(h, new IntPtr(target))) continue;
 
                         saved.Add(new MaskSaved { Pid = p.Id, Name = name, Mask = cur });
@@ -289,6 +296,12 @@ namespace FrameForge.Sys
             }
 
             if (gamePid > 0) Log.Write("affinity restore pid=" + gamePid + " mode=" + mode);
+            Forget();
+        }
+
+        internal void Forget()
+        {
+            saved.Clear();
             gamePid = -1;
             gameMask = 0;
             originalGameMask = 0;

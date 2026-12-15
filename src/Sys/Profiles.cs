@@ -32,6 +32,8 @@ namespace FrameForge.Sys
         public int OverlayMode = -1;         // -1 = 跟随全局 | 0 = 隐藏 | 1 = 显示
         public DateTime LastUsed = DateTime.MinValue;
 
+        internal GameProfile Copy() { return (GameProfile)MemberwiseClone(); }
+
         public BoostPlan Plan()
         {
             var p = new BoostPlan();
@@ -209,6 +211,84 @@ namespace FrameForge.Sys
             return Find(procName, displayName);
         }
 
+
+        /// <summary>新调用统一使用安装身份，避免裸进程名/短路径节串到别的游戏。</summary>
+        public GameProfile FindForGame(string procName, string path, string display, InstalledGame[] library)
+        {
+            GameProfile found = FindKey(GameIdentity.Key(path));
+            if (found != null) return found;
+            InstalledGame installed = GameIdentity.Registered(path, library);
+            if (installed != null) found = FindKey(GameIdentity.Key(installed.ExePath));
+            if (found != null) return found;
+            return LegacyForGame(installed, procName, display, library);
+        }
+
+        private GameProfile LegacyForGame(InstalledGame installed, string procName, string display, InstalledGame[] library)
+        {
+            if (installed == null || library == null) return null;
+            string composite = CompositeKey(installed.ProcName, installed.ExePath);
+            string name = NormalizeKey(installed.ProcName);
+            string title = NormalizeKey(installed.Name);
+            string running = NormalizeKey(procName);
+            foreach (InstalledGame other in library)
+            {
+                if (other == null || GameIdentity.SameRegistered(installed, other)) continue;
+                string op = NormalizeKey(other.ProcName);
+                string ot = NormalizeKey(other.Name);
+                if (op == name || op == running || CompositeKey(op, other.ExePath) == composite
+                    || (title.Length > 0 && (title == ot || title == op))
+                    || (ot.Length > 0 && (ot == name || ot == running || ot == NormalizeKey(display))))
+                    return null; // ambiguous old section: preserve on disk, don't apply or delete.
+            }
+            GameProfile old = FindKey(composite) ?? FindKey(name) ?? FindKey(running);
+            if (old != null)
+            {
+                string alias = NormalizeKey(old.DisplayName);
+                if (alias.Length == 0 || alias == title || alias == NormalizeKey(display)) return old;
+                return null;
+            }
+            return FindDisplay(installed.Name);
+        }
+
+        public bool SaveForGame(GameProfile profile, string procName, string path, string display, InstalledGame[] library)
+        {
+            if (profile == null) return false;
+            InstalledGame installed = GameIdentity.Registered(path, library);
+            string key = GameIdentity.Key(installed == null ? path : installed.ExePath);
+            if (key.Length == 0) return false;
+            GameProfile[] before = items.ToArray();
+            GameProfile compatible;
+            while ((compatible = LegacyForGame(installed, procName, display, library)) != null)
+                items.Remove(compatible);
+            GameProfile prior = FindKey(key);
+            profile.Name = key;
+            profile.LastUsed = DateTime.Now;
+            if (prior == null) items.Add(profile);
+            else items[items.IndexOf(prior)] = profile;
+            if (WriteAll()) return true;
+            items.Clear();
+            items.AddRange(before);
+            return false;
+        }
+
+        public bool RemoveForGame(string procName, string path, string display, InstalledGame[] library)
+        {
+            InstalledGame installed = GameIdentity.Registered(path, library);
+            string key = GameIdentity.Key(installed == null ? path : installed.ExePath);
+            if (key.Length == 0) return false;
+            GameProfile[] before = items.ToArray();
+            bool removed = false;
+            // 若有多份可确认是该安装的旧别名，全部删掉，避免打开就回退到旧策略。
+            GameProfile row;
+            while ((row = FindForGame(procName, path, display, library)) != null)
+                removed |= items.Remove(row);
+            if (!removed) return false;
+            if (WriteAll()) return true;
+            items.Clear();
+            items.AddRange(before);
+            return false;
+        }
+
         private GameProfile FindKey(string name)
         {
             string key = NormalizeKey(name);
@@ -285,7 +365,7 @@ namespace FrameForge.Sys
             if (changed) WriteAll();
         }
 
-        private void WriteAll()
+        private bool WriteAll()
         {
             try
             {
@@ -321,9 +401,10 @@ namespace FrameForge.Sys
                         sb.AppendLine("overlaymode=" + Math.Min(1, p.OverlayMode).ToString(CultureInfo.InvariantCulture));
                     sb.AppendLine("last=" + p.LastUsed.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
                 }
-                SafeFile.WriteAllText(FilePath, sb.ToString(), new UTF8Encoding(false));
+                SafeFile.WriteAtomic(FilePath, Encoding.UTF8.GetBytes(sb.ToString()), File.Exists(FilePath), null, null);
+                return true;
             }
-            catch (Exception ex) { Log.Write("profiles save: " + ex.Message); }
+            catch (Exception ex) { Log.Write("profiles save: " + ex.Message); return false; }
         }
 
         private static string B(bool v) { return v ? "1" : "0"; }

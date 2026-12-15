@@ -1,103 +1,81 @@
-﻿# 通过 GitHub REST API 推送本地提交（绕过 git:// 与 https 克隆被墙/不可达）
-# 令牌来源：Windows 凭据管理器里 git:https://github.com 的凭据，脚本只读取，绝不打印。
-# 用法：powershell -ExecutionPolicy Bypass -File .\tools\github-api-push.ps1
+﻿# Push one approved local release commit via REST, refusing divergent history.
 param(
     [string]$Repo = "caijun-1/frameforge",
-    [string]$Branch = "main",
+    [ValidatePattern('^[A-Za-z0-9._-]+$')][string]$Branch = "main",
     [string]$Root = (Get-Location).Path
 )
-
 $ErrorActionPreference = "Stop"
-Set-Location $Root
-
-# 用临时文件重定向标准输入:powershell -File 下管道和 Process 写 stdin 都可能丢 protocol 行。
-$inFile = [System.IO.Path]::GetTempFileName()
-$outFile = [System.IO.Path]::GetTempFileName()
-[System.IO.File]::WriteAllText($inFile, "protocol=https`nhost=github.com`n`n", (New-Object System.Text.ASCIIEncoding))
-$gp = Start-Process -FilePath "git" -ArgumentList "credential fill" -RedirectStandardInput $inFile -RedirectStandardOutput $outFile -NoNewWindow -Wait -PassThru
-$credText = [System.IO.File]::ReadAllText($outFile)
-Remove-Item $inFile, $outFile -Force
-$tok = ""
-foreach ($line in ($credText -split "`n")) {
-    if ($line -like "password=*") { $tok = $line.Substring(9).Trim(); break }
+Set-Location -LiteralPath $Root
+. (Join-Path $PSScriptRoot 'github-auth.ps1')
+$H = Get-FrameForgeGitHubHeaders $Repo
+$api = "https://api.github.com/repos/$Repo"
+function Api([string]$method,[string]$uri,$data=$null) {
+    if ($null -eq $data) { return Invoke-RestMethod -Method $method -Uri $uri -Headers $H -TimeoutSec 120 }
+    $json = $data | ConvertTo-Json -Depth 10 -Compress
+    Invoke-RestMethod -Method $method -Uri $uri -Headers $H -Body ([Text.Encoding]::UTF8.GetBytes($json)) -ContentType 'application/json; charset=utf-8' -TimeoutSec 180
 }
-if (-not $tok) { throw "no stored github credential; run: git credential fill and log in once" }
-$H = @{
-    Authorization = "token $tok"
-    "User-Agent"  = "FrameForge-Release"
-    Accept        = "application/vnd.github+json"
+$local = (git rev-parse HEAD).Trim()
+$localTree = (git rev-parse 'HEAD^{tree}').Trim()
+$parent = (git rev-parse HEAD~1).Trim()
+$parentTree = (git rev-parse 'HEAD~1^{tree}').Trim()
+$remote = (Api Get "$api/git/ref/heads/$Branch").object.sha
+$remoteTree = (Api Get "$api/git/commits/$remote").tree.sha
+if ($remoteTree -eq $localTree) {
+    [pscustomobject]@{ Commit=$remote; Tree=$remoteTree; AlreadyPushed=$true }
+    return
 }
-function Api($method, $uri, $body) {
-    if ($null -eq $body) { return Invoke-RestMethod -Method $method -Uri $uri -Headers $H -TimeoutSec 120 }
-    return Invoke-RestMethod -Method $method -Uri $uri -Headers $H -Body ($body | ConvertTo-Json -Depth 10 -Compress) -ContentType "application/json" -TimeoutSec 120
-}
+if ($remoteTree -ne $parentTree) { throw 'Remote head is not the approved parent tree; no history was rewritten.' }
 
-$localSha = (git rev-parse HEAD).Trim()
-$parentSha = (git rev-parse HEAD~1).Trim()
-Write-Host "local=$localSha parent=$parentSha"
-
-$ref = Api GET "https://api.github.com/repos/$Repo/git/ref/heads/$Branch" $null
-$remoteSha = $ref.object.sha
-Write-Host "remote=$remoteSha"
-if ($remoteSha -eq $localSha) { Write-Host "already pushed"; return }
-
-$baseSha = $remoteSha
-$parentTree = (git rev-parse "$parentSha^{tree}").Trim()
-if ($remoteSha -ne $parentSha) {
-    # 哈希因提交消息/编码差异漂移时,只要远端 tree 与本地父提交一致,历史内容仍然相同。
-    $remoteTree = (Api GET "https://api.github.com/repos/$Repo/git/commits/$remoteSha" $null).tree.sha
-    if ($remoteTree -ne $parentTree) { throw "remote head is not the parent of the local commit; refusing to rewrite history" }
-    Write-Host "remote hash differs but tree matches; basing on remote commit"
-}
-$files = @(git diff --name-only $parentSha $localSha)
-Write-Host ("changed files: " + $files.Count)
-
-# 原样读取 index 里的 blob 字节，避免 CRLF/BOM 被 PowerShell 改写。
-function Read-Blob([string]$sha) {
-    $p = New-Object System.Diagnostics.Process
-    $p.StartInfo.FileName = "git"
-    $p.StartInfo.Arguments = "cat-file blob $sha"
-    $p.StartInfo.RedirectStandardOutput = $true
-    $p.StartInfo.UseShellExecute = $false
-    $p.StartInfo.CreateNoWindow = $true
-    [void]$p.Start()
-    $ms = New-Object System.IO.MemoryStream
-    $p.StandardOutput.BaseStream.CopyTo($ms)
-    $p.WaitForExit()
-    return $ms.ToArray()
+# Read blob bytes verbatim, including PNG, UTF-8, and Windows line endings.
+function Read-BlobBase64([string]$sha) {
+    if ($sha -notmatch '^[0-9a-f]{40}$') { throw "Invalid blob SHA: $sha" }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'git'
+    $psi.Arguments = "cat-file blob $sha"
+    $psi.RedirectStandardOutput = $true
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $p = [Diagnostics.Process]::Start($psi)
+    $ms = New-Object IO.MemoryStream
+    try {
+        $p.StandardOutput.BaseStream.CopyTo($ms)
+        $p.WaitForExit()
+        if ($p.ExitCode -ne 0) { throw "Unable to read local blob $sha" }
+        return [Convert]::ToBase64String($ms.ToArray())
+    }
+    finally { $ms.Dispose(); $p.Dispose() }
 }
 
 $entries = @()
-foreach ($f in $files) {
-    $line = (git ls-tree HEAD -- $f) -split "`t"
-    $meta = $line[0] -split " "
-    $mode = $meta[0]
-    $sha = $meta[2]
-    $b64 = [Convert]::ToBase64String((Read-Blob $sha))
-    $blob = Api POST "https://api.github.com/repos/$Repo/git/blobs" @{ content = $b64; encoding = "base64" }
-    $entries += @{ path = $f; mode = $mode; type = "blob"; sha = $blob.sha }
-    Write-Host ("blob " + $f + " " + $blob.sha)
+foreach ($change in @(git -c core.quotepath=false diff --no-renames --name-status $parent $local)) {
+    $pieces = $change.Split([char]9)
+    if ($pieces.Length -ne 2) { throw "Unexpected Git diff format: $change" }
+    $path=$pieces[1]
+    if ($pieces[0] -eq 'D') {
+        $entries += @{path=$path; mode='100644'; type='blob'; sha=$null}
+        continue
+    }
+    $line = git -c core.quotepath=false ls-tree HEAD -- $path
+    if ($line -notmatch '^([0-9]+) blob ([0-9a-f]{40})\t') { throw "Unexpected Git tree entry: $path" }
+    $mode = $Matches[1]; $sha = $Matches[2]
+    $blob = Api Post "$api/git/blobs" @{ content=(Read-BlobBase64 $sha); encoding='base64' }
+    if ($blob.sha -ne $sha) { throw "GitHub did not preserve blob bytes: $path" }
+    $entries += @{ path=$path; mode=$mode; type='blob'; sha=$sha }
 }
+$tree = Api Post "$api/git/trees" @{base_tree=$remoteTree; tree=$entries}
+if ($tree.sha -ne $localTree) { throw 'Candidate remote tree does not exactly match the approved local tree.' }
 
-$tree = Api POST "https://api.github.com/repos/$Repo/git/trees" @{ base_tree = $parentTree; tree = $entries }
-$an = (git log -1 --format=%an).Trim()
-$ae = (git log -1 --format=%ae).Trim()
-$cn = (git log -1 --format=%cn).Trim()
-$ce = (git log -1 --format=%ce).Trim()
-$ad = (git log -1 --format=%aI).Trim()
-$cd = (git log -1 --format=%cI).Trim()
-$msg = ((git log -1 --format=%B) -join "`n").TrimEnd()
-
-$commitBody = @{
-    message   = $msg
-    tree      = $tree.sha
-    parents   = @($baseSha)
-    author    = @{ name = $an; email = $ae; date = $ad }
-    committer = @{ name = $cn; email = $ce; date = $cd }
+$commit = Api Post "$api/git/commits" @{
+    tree = $localTree
+    parents = @($remote)
+    message = ((git log -1 --format=%B) -join [char]10).TrimEnd()
+    author = @{name=(git log -1 --format=%an).Trim(); email=(git log -1 --format=%ae).Trim(); date=(git log -1 --format=%aI).Trim()}
+    committer = @{name=(git log -1 --format=%cn).Trim(); email=(git log -1 --format=%ce).Trim(); date=(git log -1 --format=%cI).Trim()}
 }
-$newCommit = Api POST "https://api.github.com/repos/$Repo/git/commits" $commitBody
-Write-Host ("new commit " + $newCommit.sha + " (local " + $localSha + ")")
-if ($newCommit.sha -ne $localSha) { Write-Warning "commit hash differs from local; remote history is still consistent" }
-
-[void](Api PATCH "https://api.github.com/repos/$Repo/git/refs/heads/$Branch" @{ sha = $newCommit.sha; force = $false })
-Write-Host "ref updated"
+if ($commit.tree.sha -ne $localTree) { throw 'Commit tree was not preserved.' }
+$now = (Api Get "$api/git/ref/heads/$Branch").object.sha
+if ($now -ne $remote) { throw 'Remote branch changed during staging; new head left untouched.' }
+[void](Api Patch "$api/git/refs/heads/$Branch" @{sha=$commit.sha; force=$false})
+$final = (Api Get "$api/git/ref/heads/$Branch").object.sha
+if ($final -ne $commit.sha) { throw 'After the update, the remote branch is not at the verified commit.' }
+[pscustomobject]@{ Commit=$commit.sha; Tree=$localTree; AlreadyPushed=$false }

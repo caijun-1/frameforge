@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Collections.Generic;
 using System.Globalization;
@@ -25,6 +25,8 @@ namespace FrameForge
             // 否则同名 DLL 会被优先加载并以管理员权限运行(报告 FF-001)。
             try { Native.SetDefaultDllDirectories(0x00000800); } catch { }
 
+            int updateCode;
+            if (UpdateInstaller.TryRun(args, out updateCode)) return updateCode;
             bool minimized = HasArg(args, "--minimized");
             bool selftest = HasArg(args, "--selftest");
 
@@ -42,20 +44,24 @@ namespace FrameForge
                 string ticks = ArgValueAt(args, "--watchdog", 2);
                 if (ticks != null)
                     long.TryParse(ticks, NumberStyles.Integer, CultureInfo.InvariantCulture, out parentStart);
-                return WatchdogCli(parentPid, parentStart);
+                return WatchdogCli(parentPid, parentStart, ArgValueAt(args, "--watchdog", 3));
             }
 
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-
+            // Open the activation signal before competing for the mutex. The second process can
+            // retain a request while the first is still restoring state or creating its main UI.
             bool created;
+            using (var openRequests = InstanceOpenRequests.Create())
             using (var mutex = new Mutex(true, MutexName, out created))
             {
                 if (!created)
                 {
-                    ActivateExisting();
+                    if (!minimized && (!openRequests.Request(false) || openRequests.NewChannel))
+                        TryActivateOlderInstance();
                     return 0;
                 }
+
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
 
                 Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e)
                 { Log.Write("ui thread: " + e.Exception); };
@@ -83,7 +89,19 @@ namespace FrameForge
 
                 try
                 {
-                    Application.Run(new UI.MainForm(st, minimized));
+                    using (var main = new UI.MainForm(st, minimized))
+                    {
+                        main.TakeOpenRequest = openRequests.Take;
+                        main.Shown += delegate
+                        {
+                            main.BeginInvoke((MethodInvoker)delegate
+                            {
+                                string message = UpdateInstaller.AppReady(args);
+                                if (message.Length != 0) main.Toast(message);
+                            });
+                        };
+                        Application.Run(main);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -129,68 +147,39 @@ namespace FrameForge
             return null;
         }
 
-        /// <summary>父进程身份是否仍是当初启动看门狗的那个进程（防止 PID 复用）。</summary>
-        private static bool ParentAlive(int pid, long startTicks)
+        private static int WatchdogCli(int parentPid, long parentStart, string readyToken)
         {
+            Guid nonce;
+            if (parentPid <= 0 || parentStart <= 0 || !Guid.TryParseExact(readyToken, "N", out nonce)) return 2;
+            IntPtr parent = IntPtr.Zero;
             try
             {
-                using (Process p = Process.GetProcessById(pid))
+                parent = Native.OpenProcess(Native.SYNCHRONIZE, false, parentPid);
+                if (parent == IntPtr.Zero) return 1;
+                using (Process p = Process.GetProcessById(parentPid))
                 {
-                    // 没有记录启动时刻（旧版本启动的看门狗）时只按存在性判断。
-                    if (startTicks > 0 && p.StartTime.ToUniversalTime().Ticks != startTicks) return false;
-                    return true;
+                    if (p.StartTime.ToUniversalTime().Ticks != parentStart || p.HasExited) return 1;
                 }
-            }
-            catch { return false; }
-        }
-
-        /// <summary>
-        /// 看门狗只跟随父进程生命周期。正常退出清日志后无需动作；崩溃后统一对账两类事务。
-        /// 没有 12 小时上限，也不会因暂时没有日志而提前退出。
-        /// P1-5：先校验父进程身份；PID 被复用时仍执行 RecoverStale，不跳过恢复。
-        /// </summary>
-        private static int WatchdogCli(int parentPid, long parentStart)
-        {
-            if (parentPid <= 0) return 2;
-            IntPtr h = IntPtr.Zero;
-            try { h = Native.OpenProcess(Native.SYNCHRONIZE, false, parentPid); }
-            catch (Exception ex) { Log.Write("watchdog open: " + ex.Message); }
-
-            bool alive = ParentAlive(parentPid, parentStart);
-            if (!alive)
-            {
-                // 父进程已退出，或 PID 已被别的进程复用：句柄可能等错对象，直接进入恢复。
-                Log.Write("watchdog parent gone or pid reused pid=" + parentPid);
-                if (h != IntPtr.Zero) { try { Native.CloseHandle(h); } catch { } h = IntPtr.Zero; }
-            }
-
-            if (alive)
-            {
-                if (h == IntPtr.Zero)
+                // Signal only after acquiring and validating the parent handle. If setup failed,
+                // or the parent has already abandoned its request, no system changes were authorized.
+                using (var ready = EventWaitHandle.OpenExisting(BoostEngine.WatchdogEventPrefix + readyToken))
+                    if (!ready.Set()) return 1;
+                while (true)
                 {
-                    // 父进程仍在但打不开时，不能把活动事务误判成崩溃遗留。
-                    Log.Write("watchdog parent access denied pid=" + parentPid);
-                    return 1;
-                }
-                try
-                {
-                    while (true)
+                    uint wait = Native.WaitForSingleObject(parent, 60000);
+                    if (wait == Native.WAIT_OBJECT_0) break;
+                    if (wait == Native.WAIT_FAILED || wait == Native.WAIT_ABANDONED)
                     {
-                        uint w = Native.WaitForSingleObject(h, 60000);
-                        if (w == Native.WAIT_OBJECT_0 || w == Native.WAIT_ABANDONED) break;
-                        if (w == Native.WAIT_FAILED)
-                        {
-                            Log.Write("watchdog wait failed; active transaction left untouched");
-                            return 1;
-                        }
+                        Log.Warn("watchdog wait failed; active transaction not touched");
+                        return 1;
                     }
                 }
-                finally { try { Native.CloseHandle(h); } catch { } }
             }
-
-            if (!BoostJournal.Pending) return 0;
-            BoostJournal.RecoverStale();
-            return 0;
+            catch (Exception ex) { Log.Warn("watchdog: " + ex.Message); return 1; }
+            finally { if (parent != IntPtr.Zero) Native.CloseHandle(parent); }
+            var report = new ReconcileReport();
+            BoostJournal.RecoverStale(report, parentPid, parentStart);
+            return report.Clean ? 0 : 1;
         }
 
         /// <summary>
@@ -201,7 +190,8 @@ namespace FrameForge
         {
             var rep = new ReconcileReport();
             int n = BoostJournal.RestoreAll(rep);
-            Log.Write("restore cli: reverted=" + n + " conflict=" + rep.Conflict + " failed=" + rep.Failed);
+            Log.Write("restore cli: reverted=" + n + " conflict=" + rep.Conflict + " failed=" + rep.Failed
+                + " unreadable=" + rep.Unreadable + " deferred=" + rep.Deferred);
             if (!rep.Clean) return 1;
             return n > 0 ? 0 : 2;
         }
@@ -235,16 +225,25 @@ namespace FrameForge
             return 0;
         }
 
-        /// <summary>单实例:把已运行的窗口叫回前台。</summary>
-        private static void ActivateExisting()
+        /// <summary>仅兼容尚不监听保留请求的旧进程；新版本不依赖窗口标题。</summary>
+        private static void TryActivateOlderInstance()
         {
-            for (int i = 0; i < 12; i++)
+            for (int i = 0; i < 6; i++)
             {
                 IntPtr hwnd = Native.FindWindow(null, "FrameForge");
                 if (hwnd != IntPtr.Zero)
                 {
-                    Native.PostMessage(hwnd, Native.WM_SHOWME, IntPtr.Zero, IntPtr.Zero);
-                    return;
+                    try
+                    {
+                        int pid;
+                        Native.GetWindowThreadProcessId(hwnd, out pid);
+                        string path = Native.ProcessPath(pid);
+                        if (!string.IsNullOrEmpty(path)
+                            && string.Equals(FileVersionInfo.GetVersionInfo(path).ProductName, "FrameForge",
+                                StringComparison.OrdinalIgnoreCase)
+                            && Native.PostMessage(hwnd, Native.WM_SHOWME, IntPtr.Zero, IntPtr.Zero)) return;
+                    }
+                    catch { }
                 }
                 Thread.Sleep(120);
             }
@@ -548,6 +547,9 @@ namespace FrameForge
             {
                 string note;
                 check("gamma per-display recovery", GammaRecovery.SelfTest(out note), note);
+                check("gamma background worker", GammaWorker.SelfTest(out note), note);
+                check("brightness write routing", Display.SelfTestRouting(out note), note);
+                check("monitor worker lifetime", FrameForge.Sys.Monitor.SelfTestLifetime(out note), note);
             }
             catch (Exception ex) { check("gamma per-display recovery", false, ex.Message); }
 
@@ -560,6 +562,13 @@ namespace FrameForge
                 check("overlay init", ovOk, ovOk ? ovNote : ("visuals failed: " + ovNote));
             }
             catch (Exception ex) { check("overlay init", false, ex.Message); }
+            try
+            {
+                string uiNote;
+                bool uiOk = UiRegressions.SelfTest(out uiNote);
+                check("UI state regressions", uiOk, uiNote);
+            }
+            catch (Exception ex) { check("UI state regressions", false, ex.Message); }
 
             // 11. 进程名
             try
@@ -750,7 +759,7 @@ namespace FrameForge
                     check("journal checksum tamper", BoostJournal.Fnv1a(body + "x") != tx.Checksum,
                         "fnv1a detects one-byte change");
 
-                    BoostJournal.Save(tx);
+                    BoostJournal.Begin(tx);
                     Transaction back = BoostJournal.Load();
                     check("boost journal v2", back != null && back.Actions.Count == 9
                         && back.State == TxState.COMMITTED && back.MigratedFrom == 0
@@ -769,7 +778,7 @@ namespace FrameForge
                     var realtime = BoostJournal.NewTransaction(OwnerKind.REALTIME, 0, "selftest-realtime", -1);
                     BoostJournal.NewAction(realtime, ActionKind.PRIORITY_CLASS, g, "32", "128");
                     realtime.State = TxState.COMMITTED;
-                    BoostJournal.Save(realtime);
+                    BoostJournal.Begin(realtime);
                     Transaction realtimeBack = BoostJournal.Load(OwnerKind.REALTIME);
                     check("journal realtime isolated", realtimeBack != null && realtimeBack.Owner == OwnerKind.REALTIME
                         && realtimeBack.Actions.Count == 1 && realtimeBack.Actions[0].Owner == OwnerKind.REALTIME
@@ -779,7 +788,7 @@ namespace FrameForge
 
                     // v1 迁移：只构造 POWER_SCHEME + REG_DWORD，不虚构其它 7 类。
                     string v1 = "game=0|selftest\n" + "scheme=" + BoostEngine.SchemeBalanced + "\n"
-                        + "reg=Software\\FrameForge\\Selftest|v|0|7\n";
+                        + @"reg=System\GameConfigStore|GameDVR_Enabled|0|7" + "\n";
                     SafeFile.WriteAllText(BoostJournal.FilePath, v1, new UTF8Encoding(false));
                     Transaction migrated = BoostJournal.Load();
                     check("journal v1 migrate", migrated != null && migrated.MigratedFrom == 1
@@ -793,8 +802,8 @@ namespace FrameForge
                         + "sum=00000000:00000000000000000000000000000000\n";
                     SafeFile.WriteAllText(BoostJournal.FilePath, corrupt, new UTF8Encoding(false));
                     Transaction bad = BoostJournal.Load();
-                    check("journal corrupt quarantine", bad == null && !File.Exists(BoostJournal.FilePath),
-                        bad == null ? "bad checksum moved aside" : "corrupt journal was accepted");
+                    check("journal corrupt preserved", bad == null && File.Exists(BoostJournal.FilePath),
+                        bad == null ? "bad checksum retained for recovery review" : "corrupt journal was accepted");
                     BoostJournal.Clear();
                 }
             }
@@ -937,75 +946,19 @@ namespace FrameForge
             }
             catch (Exception ex) { check("singleccd policy selftest", false, ex.Message); }
 
-            // 16g. 对账状态机与注册表缺失原值，只操作独立测试键。
-            if (!BoostJournal.Pending)
+            // 16g. Real journal files inside the fixture scope, no process/registry writes.
+            try
             {
-                string regPath = @"Software\FrameForge.SelftestReconcile." + Guid.NewGuid().ToString("N");
-                var ctx = new ReconcileContext();
-                ctx.IsSameProcess = true;
-                ctx.IsAdmin = true;
-                try
-                {
-                    using (var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(regPath))
-                        key.SetValue("v", 99, Microsoft.Win32.RegistryValueKind.DWord);
-                    var conflictTx = BoostJournal.NewTransaction(OwnerKind.ONE_SHOT, 0, "selftest-conflict", -1);
-                    var conflictAction = BoostJournal.NewAction(conflictTx, ActionKind.REG_DWORD, null,
-                        BoostJournal.Base64Int(1), BoostJournal.Base64Int(2));
-                    conflictAction.Path = regPath;
-                    conflictAction.Name = "v";
-                    conflictAction.Existed = true;
-                    conflictAction.Status = ActionStatus.CONFLICT_SKIPPED;
-                    conflictTx.State = TxState.COMMITTED;
-                    BoostJournal.Save(conflictTx);
-                    ReconcileReport conflict = BoostJournal.Reconcile(BoostJournal.Load(), ctx);
-                    check("journal conflict retained", conflict.Conflict == 1 && File.Exists(BoostJournal.FilePath),
-                        "historical conflict is retried, never silently cleared");
-                    using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(regPath, true))
-                        key.SetValue("v", 1, Microsoft.Win32.RegistryValueKind.DWord);
-                    ReconcileReport resolved = BoostJournal.Reconcile(BoostJournal.Load(), ctx);
-                    check("journal conflict resolved", resolved.Clean && !File.Exists(BoostJournal.FilePath),
-                        "only current==old allows journal cleanup");
-
-                    BoostJournal.Clear();
-                    using (var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(regPath))
-                        key.SetValue("v", 0, Microsoft.Win32.RegistryValueKind.DWord);
-                    var missingTx = BoostJournal.NewTransaction(OwnerKind.ONE_SHOT, 0, "selftest-missing", -1);
-                    var missingAction = BoostJournal.NewAction(missingTx, ActionKind.REG_DWORD, null,
-                        BoostJournal.Base64Int(0), BoostJournal.Base64Int(0));
-                    missingAction.Path = regPath;
-                    missingAction.Name = "v";
-                    missingAction.Existed = false;
-                    missingAction.Status = ActionStatus.APPLIED_CONFIRMED;
-                    missingTx.State = TxState.COMMITTED;
-                    BoostJournal.Save(missingTx);
-                    ReconcileReport missing = BoostJournal.Reconcile(BoostJournal.Load(), ctx);
-                    object left;
-                    using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(regPath))
-                        left = key == null ? null : key.GetValue("v", null);
-                    check("journal missing reg original", missing.Clean && left == null,
-                        "old missing + new zero deletes the created value");
-
-                    var pendingTx = BoostJournal.NewTransaction(OwnerKind.ONE_SHOT, 0, "selftest-pending", -1);
-                    var pendingAction = BoostJournal.NewAction(pendingTx, ActionKind.REG_DWORD, null,
-                        BoostJournal.Base64Int(0), BoostJournal.Base64Int(7));
-                    pendingAction.Path = regPath;
-                    pendingAction.Name = "v";
-                    pendingAction.Existed = false;
-                    pendingTx.State = TxState.COMMITTED;
-                    BoostJournal.Save(pendingTx);
-                    ReconcileReport pending = BoostJournal.Reconcile(BoostJournal.Load(), ctx);
-                    check("journal pending missing noop", pending.Clean && pending.Conflict == 0,
-                        "PENDING before Apply already matches the missing original");
-                }
-                catch (Exception ex) { check("journal reconcile regression", false, ex.Message); }
-                finally
-                {
-                    BoostJournal.Clear();
-                    BoostJournal.Clear(OwnerKind.REALTIME);
-                    try { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(regPath, false); } catch { }
-                }
+                string detail;
+                check("guarded boost transactions", BoostJournal.SelfTestTransactions(out detail), detail);
+                check("shared memory trim gate", MemoryTrimGate.SelfTest(out detail), detail);
+                check("game profile runtime overlay", UI.GameRuntimeOverrides.SelfTest(out detail), detail);
+                check("game identity exact path", GameIdentity.SelfTest(out detail), detail);
+                check("GPU telemetry partial provider", GpuTelemetry.SelfTest(out detail), detail);
+                check("session timeline and capture gaps", SessionTimeline.SelfTest(out detail), detail);
+                check("FPS baseline source comparison", PerfCompare.SelfTest(out detail), detail);
             }
-            else check("journal reconcile regression", false, "unexpected pending test journal");
+            catch (Exception ex) { check("guarded boost transactions", false, ex.Message); }
 
             // 17. 系统体检(只读)
             try
@@ -1124,7 +1077,8 @@ namespace FrameForge
                     // 21a. tampered HMAC (sum=<fnv1a>:<hmac>)
                     var txHmac = BoostJournal.NewTransaction(OwnerKind.ONE_SHOT, 0, "selftest-hmac", -1);
                     txHmac.State = TxState.COMMITTED;
-                    BoostJournal.Save(txHmac);
+                    BoostJournal.NewAction(txHmac, ActionKind.MEMORY_TRIM, null, "", "").Revertible = false;
+                    BoostJournal.Begin(txHmac);
                     string[] hmacLines = File.ReadAllLines(jPath, utf8NoBom);
                     bool macFound = false;
                     for (int i = 0; i < hmacLines.Length; i++)
@@ -1144,35 +1098,37 @@ namespace FrameForge
                     {
                         File.WriteAllLines(jPath, hmacLines, utf8NoBom);
                         Transaction loadedHmac = BoostJournal.Load();
-                        check("journal tampered hmac quarantined",
-                            loadedHmac == null && !File.Exists(jPath),
-                            "tampered hmac rejected and quarantined");
+                        check("journal authentication failure preserved",
+                            loadedHmac == null && File.Exists(jPath),
+                            "unverified data rejected without discarding it");
+                        BoostJournal.Clear();
                     }
                     else
                     {
-                        skip("journal tampered hmac quarantined", "no mac key available");
+                        skip("journal authentication failure preserved", "no mac key available");
                     }
 
                     // 21b. missing sum=
                     var txSum = BoostJournal.NewTransaction(OwnerKind.ONE_SHOT, 0, "selftest-nosum", -1);
                     txSum.State = TxState.COMMITTED;
-                    BoostJournal.Save(txSum);
+                    BoostJournal.NewAction(txSum, ActionKind.MEMORY_TRIM, null, "", "").Revertible = false;
+                    BoostJournal.Begin(txSum);
                     string[] sumLines = File.ReadAllLines(jPath, utf8NoBom);
                     var stripped = new List<string>();
                     for (int i = 0; i < sumLines.Length; i++)
                         if (!sumLines[i].StartsWith("sum=", StringComparison.Ordinal)) stripped.Add(sumLines[i]);
                     File.WriteAllLines(jPath, stripped.ToArray(), utf8NoBom);
                     Transaction loadedSum = BoostJournal.Load();
-                    check("journal missing sum quarantined",
-                        loadedSum == null && !File.Exists(jPath),
-                        "missing sum= rejected and quarantined");
+                    check("journal missing checksum preserved",
+                        loadedSum == null && File.Exists(jPath),
+                        "missing sum rejected and retained");
 
                     // 21c. unknown schema v=99
                     File.WriteAllText(jPath, "v=99\ntx=selftest\n", utf8NoBom);
                     Transaction loadedVer = BoostJournal.Load();
-                    check("journal unknown schema v99 quarantined",
-                        loadedVer == null && !File.Exists(jPath),
-                        "v=99 rejected and quarantined");
+                    check("journal unknown schema preserved",
+                        loadedVer == null && File.Exists(jPath),
+                        "unknown schema rejected and retained");
                 }
                 catch (Exception ex) { check("journal tamper quarantine", false, ex.Message); }
                 finally
@@ -1257,6 +1213,15 @@ namespace FrameForge
                 }
             }
             catch (Exception ex) { check("fps copy frame graph & low01", false, ex.Message); }
+
+            try
+            {
+                string info;
+                check("settings preserve unreadable/original and backup", Settings.SelfTestPersistence(out info), info);
+                check("update exact PE release version", UpdateCheck.SelfTestVersion(out info), info);
+                check("update atomic replace and rollback", UpdateInstaller.SelfTest(out info), info);
+            }
+            catch (Exception ex) { check("settings/updater test", false, ex.Message); }
 
             // 26. Wave 1 & Wave 2: SessionStore.BaselineFor
             try

@@ -18,7 +18,7 @@ namespace FrameForge.Sys
         private bool throttleSupported = true;
 
         public string DeviceName = "";
-        public bool Available { get { return ready; } }
+        public bool Available { get { return ready && !broken; } }
 
         // 显卡驱动复位 / 驱动自身出问题时,nvml.dll 里可能直接抛访问违例(CSE),
         // 普通 catch 接不住会让整个程序退出(日志里 11:29 那次就是这样崩的)。

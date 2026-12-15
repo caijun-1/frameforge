@@ -1,18 +1,31 @@
 name: release
 
-# 打 tag 或手动触发：CI 从源码构建 -> SignPath 签名 -> 发布 Release
-# 未配置 SignPath 变量时自动跳过签名，只发未签名产物。
-
+# Tag builds and optional SignPath signing may produce QA artifacts. Only the
+# vetted-asset REST publisher in tools owns public releases; Actions never
+# attach or replace a binary built from the same source with a different hash.
 on:
   push:
     tags: ["v*"]
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Already published tag to verify (leave empty for a QA build)"
+        required: false
+        type: string
+      sign:
+        description: "Request a SignPath QA artifact instead of publishing"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.tag == '')
     runs-on: windows-latest
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
@@ -23,37 +36,29 @@ jobs:
         shell: pwsh
         run: ./build.ps1
 
-      # 自检不通过就不发布:能编译但一跑就崩的包不该流到 Release。
       - name: Self test
         shell: pwsh
         run: |
           $log = Join-Path $env:TEMP "frameforge_selftest.log"
-          Remove-Item $log -ErrorAction SilentlyContinue
           $p = Start-Process -FilePath ./FrameForge.exe -ArgumentList "--selftest" -Wait -PassThru
           if (Test-Path $log) { Get-Content $log -Encoding UTF8 }
-          if ($p.ExitCode -ne 0) { throw "self test failed (exit $($p.ExitCode))" }
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: selftest-log
-          path: ${{ runner.temp }}/frameforge_selftest.log
-          if-no-files-found: warn
+          if ($p.ExitCode -ne 0 -or !(Test-Path $log) -or !(Select-String -LiteralPath $log -Pattern '^RESULT: OK$')) {
+            throw "self test failed (exit $($p.ExitCode))"
+          }
 
       - id: upload
         uses: actions/upload-artifact@v4
         with:
-          name: frameforge-unsigned
+          name: frameforge-qa-unsigned
           path: FrameForge.exe
           if-no-files-found: error
 
   sign:
     needs: build
-    # 仓库变量 SIGNPATH_PROJECT_SLUG 为空时跳过，因此可以先合并代码、后补签名
-    if: vars.SIGNPATH_PROJECT_SLUG != ''
+    if: github.event_name == 'workflow_dispatch' && inputs.sign && vars.SIGNPATH_PROJECT_SLUG != ''
     runs-on: ubuntu-latest
     steps:
-      - name: Submit signing request to SignPath
+      - name: Submit signing request for a QA artifact
         uses: signpath/github-action-submit-signing-request@v1
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -61,62 +66,42 @@ jobs:
           project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
           signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
           artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG }}
-          # 必须是上传产物的数字 ID，不是产物名称
           github-artifact-id: ${{ needs.build.outputs.artifact-id }}
           wait-for-completion: true
           output-artifact-directory: signed
-
       - uses: actions/upload-artifact@v4
         with:
-          name: frameforge-signed
+          name: frameforge-qa-signed
           path: signed/
           if-no-files-found: error
 
-  release:
-    needs: [build, sign]
-    if: always() && needs.build.result == 'success' && startsWith(github.ref, 'refs/tags/')
+  verify:
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
     steps:
-      - name: Verify signing succeeded when configured
-        if: vars.SIGNPATH_PROJECT_SLUG != '' && needs.sign.result != 'success'
-        run: |
-          echo "SignPath signing is configured but did not succeed (result: ${{ needs.sign.result }})"
-          exit 1
-
-      # 发布说明放在 docs/release-notes/<tag>.md，不 checkout 就没有这个文件，
-      # 只能退回自动生成的提交摘要。
       - uses: actions/checkout@v4
-
-      # 签名成功就用签名产物，否则发未签名产物；两者不合并，避免同名覆盖
-      - uses: actions/download-artifact@v4
-        if: needs.sign.result == 'success'
         with:
-          name: frameforge-signed
-          path: dist
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
 
-      - uses: actions/download-artifact@v4
-        if: needs.sign.result != 'success'
-        with:
-          name: frameforge-unsigned
-          path: dist
-
-      - name: Publish release
-        env:
-          # 配了 RELEASE_TOKEN（自己账号的 PAT）就以本人身份发布，否则退回内置 token（显示为 github-actions[bot]）
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+      - name: Verify tag, downloaded bytes and package metadata
+        shell: bash
         run: |
-          TAG="${{ github.ref_name }}"
-          sha256sum dist/FrameForge.exe | awk '{print $1}' > dist/FrameForge.exe.sha256
-          # 有手写的中英文发布说明就用它,没有才退回自动生成的提交摘要。
-          NOTES="docs/release-notes/${TAG}.md"
-          if [ -f "$NOTES" ]; then
-            gh release create "$TAG" dist/FrameForge.exe dist/FrameForge.exe.sha256 \
-              --repo "${{ github.repository }}" \
-              --title "FrameForge $TAG" \
-              --notes-file "$NOTES"
-          else
-            gh release create "$TAG" dist/FrameForge.exe dist/FrameForge.exe.sha256 \
-              --repo "${{ github.repository }}" \
-              --title "FrameForge $TAG" \
-              --generate-notes
-          fi
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
+          TAG_COMMIT="$(gh api "repos/$REPO/commits/$TAG" --jq .sha)"
+          test "$TAG_COMMIT" = "$(git rev-parse HEAD)"
+          gh release download "$TAG" --repo "$REPO" -p 'FrameForge.exe' -p 'FrameForge.exe.sha256' -D "$RUNNER_TEMP"
+          ACTUAL="$(sha256sum "$RUNNER_TEMP/FrameForge.exe" | cut -d ' ' -f1)"
+          EXPECTED="$(awk 'NR==1 {print tolower($1)}' "$RUNNER_TEMP/FrameForge.exe.sha256")"
+          test "$ACTUAL" = "$EXPECTED"
+          VERSION="${TAG#v}"
+          grep -Fq ">$ACTUAL</span>" docs/index.html
+          grep -Fiq "$ACTUAL" packaging/chocolatey/tools/chocolateyInstall.ps1
+          grep -Fiq "$ACTUAL" packaging/chocolatey/tools/VERIFICATION.txt
+          grep -Fiq "$ACTUAL" packaging/scoop/frameforge.json
+          grep -Fiq "$ACTUAL" "packaging/winget/manifests/j/JunCai/FrameForge/$VERSION/JunCai.FrameForge.installer.yaml"
+          echo "$TAG $TAG_COMMIT $ACTUAL"

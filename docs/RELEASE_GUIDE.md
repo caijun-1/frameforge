@@ -11,7 +11,7 @@
   - `AssemblyFileVersion`
   - `AssemblyInformationalVersion`
 - `UpdateCheck.CurrentVersion` 直接读取程序集版本，不需要单独改。
-- Git tag 与 Release 用 `v1.7.2` 形式；更新器比较时只看前三段。
+- Git tag 与 Release 用 `v1.7.2` 形式。更新器比较完整版本；只有缺省的第四段与 `.0` 等价，非零修订号不能省略。
 
 ## 2. 每次发版必须改的地方
 
@@ -196,7 +196,7 @@ Get-Process FrameForge -ErrorAction SilentlyContinue
 ### 3.3 构建
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\build.ps1
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -VersionedOutput
 ```
 
 构建脚本会先校验版本三属性、manifest 与 I18n，再编译 `src` 下全部 `.cs`。输出应为 `version: X.Y.Z`，没有 `CS0016`。
@@ -204,7 +204,8 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ### 3.4 自检
 
 ```powershell
-Start-Process .\FrameForge.exe -ArgumentList '--selftest' -Wait
+$exe = (Resolve-Path .\deliverables\vX.Y.Z\FrameForge.exe).Path
+Start-Process -FilePath $exe -ArgumentList '--selftest' -Wait
 Get-Content (Join-Path $env:TEMP 'frameforge_selftest.log') -Tail 6
 ```
 
@@ -213,7 +214,7 @@ Get-Content (Join-Path $env:TEMP 'frameforge_selftest.log') -Tail 6
 再确认文件属性：
 
 ```powershell
-(Get-Item .\FrameForge.exe).VersionInfo | Select-Object FileVersion,ProductVersion
+(Get-Item -LiteralPath $exe).VersionInfo | Select-Object FileVersion,ProductVersion
 ```
 
 应得到 `X.Y.Z.0` 与 `X.Y.Z`。
@@ -223,8 +224,8 @@ Get-Content (Join-Path $env:TEMP 'frameforge_selftest.log') -Tail 6
 构建完成后不要再重新编译，否则 PE 时间戳会改变哈希。
 
 ```powershell
-$h = (Get-FileHash .\FrameForge.exe -Algorithm SHA256).Hash.ToLower()
-"$h  FrameForge.exe" | Set-Content .\FrameForge.exe.sha256 -Encoding ASCII
+$h = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLower()
+"$h  FrameForge.exe" | Set-Content -LiteralPath "$exe.sha256" -Encoding ASCII
 $h
 ```
 
@@ -258,19 +259,34 @@ powershell -ExecutionPolicy Bypass -File .\tools\github-api-push.ps1
 
 不要使用 `--force` 推 main。
 
-### 3.7 创建 Release 并上传资产
+### 3.7 创建草稿、校验附件并正式发布
 
-PowerShell 的 `-File` 模式不会把逗号解析成数组，必须用 `-Command` 调用：
+GitHub Actions 在 tag 推送时仍可构建和自检，但不会发布或替换附件。正式发布只用已通过验收的同一个 EXE。先用脚本准备本地网站与包管理器 SHA，再提交并推送源代码：
 
-```powershell
-powershell -ExecutionPolicy Bypass -Command "& .\tools\github-api-release.ps1 -Tag vX.Y.Z -Name 'FrameForge vX.Y.Z' -Notes 'docs\release-notes\vX.Y.Z.md','docs\release-notes\vX.Y.Z.en.md' -Assets 'FrameForge.exe','FrameForge.exe.sha256'"
-```
+~~~powershell
+$exe = (Resolve-Path .\deliverables\vX.Y.Z\FrameForge.exe).Path
+$sha = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+& .\tools\stage-release-metadata.ps1 -Exe $exe -ExpectedSha256 $sha -Write
+~~~
 
-如果 Release 已创建但正文或资产缺失，不要删除重建，用 `-UpdateId` 修补：
+REST 推送会返回实际远端提交的 Commit 字段（提交 SHA 可能与本地不同，tree 必须一致）。用该 SHA 写入 Release；不要隐式引用随后可能移动的 main。凭据只从现有 Git Credential Manager 会话读到进程内存，不写到临时文件或输出。
 
-```powershell
-powershell -ExecutionPolicy Bypass -Command "& .\tools\github-api-release.ps1 -Tag vX.Y.Z -Name 'FrameForge vX.Y.Z' -Notes 'docs\release-notes\vX.Y.Z.md','docs\release-notes\vX.Y.Z.en.md' -Assets 'FrameForge.exe','FrameForge.exe.sha256' -UpdateId 123456789"
-```
+~~~powershell
+$tag = 'vX.Y.Z'
+$remote = '上一步验证过的远端 Commit SHA'
+$notes = @("docs\release-notes\$tag.md", "docs\release-notes\$tag.en.md")
+$assets = @($exe, "$exe.sha256")
+$draft = & .\tools\github-api-release.ps1 -Tag $tag -Target $remote -ExpectedSha256 $sha -Notes $notes -Assets $assets -Draft
+$draft
+~~~
+
+脚本确认两个附件的 GitHub SHA-256、字节数、标签、目标 commit 和中英文说明一致，才返回成功的草稿 ID。草稿上传中断时，用相同参数加 -UpdateId <ID> 续传，已有附件会再检查，不会覆盖。对验收通过的草稿执行单独一步：
+
+~~~powershell
+& .\tools\github-api-release.ps1 -Tag $tag -Target $remote -ExpectedSha256 $sha -Notes $notes -Assets $assets -UpdateId $draft.ID -PublishVerified
+~~~
+
+如果使用网页手动提交，也要先创建草稿、核对目标提交和已上传附件字节，再发布。勿因发布路径变化重新编译或覆盖附件。
 
 ### 3.8 发布后验证
 

@@ -1,10 +1,9 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
-using Microsoft.Win32;
 using FrameForge.Sys;
 
 namespace FrameForge.UI
@@ -15,9 +14,8 @@ namespace FrameForge.UI
         private const int HotkeyBoost = 1;
         private const int HotkeyOverlay = 2;
         private const int HotkeyFilter = 3;
-        private const uint MOD_ALT = 0x0001;
-        private const uint MOD_CONTROL = 0x0002;
         private const uint MOD_NOREPEAT = 0x4000;
+        private HotkeyBindings shortcuts;
 
         private bool boosting;
         private bool rebuildQueued;
@@ -28,16 +26,6 @@ namespace FrameForge.UI
         // 进程失联宽限:反作弊/权限导致的瞬时读取失败不能立刻还原加速。
         private int lostPid = -1;
         private DateTime lostAt = DateTime.MinValue;
-
-        // 按游戏自动覆盖的桌面原值备份，游戏退出或手动还原时恢复。
-        private bool hasSavedCorePolicy;
-        private string savedCorePolicy = "auto";
-        private bool hasSavedFilter;
-        private int savedFilterMode = 0;
-        private int savedFilterPreset = 0;
-        private int savedFilterIntensity = 100;
-        private bool hasSavedOverlay;
-        private bool savedOverlayOn = false;
 
         private void OsdToast(string key)
         {
@@ -128,19 +116,27 @@ namespace FrameForge.UI
             // 再走一次健康页的系统项还原,最后把还挂起着的后台进程恢复回来。
             var rep = new ReconcileReport();
             int n = 0;
+            if (Boost != null && Boost.Active) RestoreBoost(false);
+            if (RealBoost != null && RealBoost.Active)
+            {
+                RealBoost.Stop();
+                St.RealBoost = false;
+                SaveSettingsSoon();
+            }
             try { n = BoostJournal.RestoreAll(rep); }
-            catch (Exception ex) { Log.Write("restore all: " + ex.Message); }
+            catch (Exception ex) { rep.Failed++; Log.Write("restore all: " + ex.Message); }
             bool needAdmin = false;
             try
             {
                 n += Tune.RestoreAll(out needAdmin);
                 if (needAdmin) Log.Write("restore all: some registry items need admin");
             }
-            catch (Exception ex) { Log.Write("restore tune: " + ex.Message); }
-            RestoreBoost(false);
+            catch (Exception ex) { rep.Failed++; Log.Write("restore tune: " + ex.Message); }
 
             if (setPage != null) setPage.SyncState();
-            if (!rep.Clean || needAdmin || BoostJournal.Pending)
+            if (rep.Unreadable > 0)
+                Toast(I18n.T("boost.journal.unreadable"));
+            else if (!rep.Clean || needAdmin || BoostJournal.Pending)
                 Toast(I18n.T("toast.restore.warn"));
             else
                 Toast(n > 0 ? I18n.T("toast.restoreall", n) : I18n.T("toast.restored"));
@@ -248,15 +244,12 @@ namespace FrameForge.UI
 
             string name = "";
             int pid = -1;
-            // 锁定游戏优先:即使当前前台是别的程序,也加速用户指定的那个游戏。
-            if (St.BoostPin.Length > 0)
-            {
-                pid = FrameForge.Sys.Monitor.FindProcessByName(St.BoostPin);
-                if (pid > 0) name = St.BoostPin;
-            }
-            if (pid <= 0) pid = BoostEngine.DetectGamePid(out name);
+            // 锁定目标不可验证时不能悄悄转去加速另一个同名或前台程序。
+            bool pinned = St.BoostPin.Length > 0;
+            if (pinned) pid = FindPinnedProcess(out name);
+            else pid = BoostEngine.DetectGamePid(out name);
             SysSample s = Mon.Current;
-            if (pid <= 0 && s != null && s.GameRecent && s.GamePid > 0)
+            if (!pinned && pid <= 0 && s != null && s.GameRecent && s.GamePid > 0)
             {
                 pid = s.GamePid;
                 name = s.GameName.Length > 0 ? s.GameName : I18n.T("mon.game.generic");
@@ -295,9 +288,10 @@ namespace FrameForge.UI
             BoostResult[] box = new BoostResult[1];
             string gameName = name;
             int gamePid = pid;
+            string gamePath = Native.ProcessPath(gamePid);
             ThreadPool.QueueUserWorkItem(delegate
             {
-                try { box[0] = Boost.Apply(plan, gamePid, gameName); }
+                try { if (!trimShutdown) box[0] = Boost.Apply(plan, gamePid, gameName); }
                 catch (Exception ex) { Log.Write("boost: " + ex.Message); }
 
                 Post(delegate
@@ -311,14 +305,14 @@ namespace FrameForge.UI
                     }
                     if (r == null || !r.Ok)
                     {
-                        Toast(I18n.T("toast.nogame"));
+                        Toast(I18n.T(r == null ? "boost.result.empty" : BoostFailureKey(r.Error)));
                         return;
                     }
                     string summary = ComposeResult(r);
                     StateHub.LastBoostResult = summary;
                     if (boostPage != null) boostPage.SetResult(summary);
                     if (St.BoostProfile)
-                        SaveProfile(gameName, plan, ProfileDisplayName(gamePid, gameName, s));
+                        SaveProfile(gamePid, gameName, gamePath, plan, s);
                     lastAutoPid = gamePid;
                     Toast(I18n.T("toast.boosted"));
                     OsdToast("osd.boost_on");
@@ -334,36 +328,14 @@ namespace FrameForge.UI
         public void ToggleBoostPin()
         {
             string current = St.BoostPin;
-            string target = ManualTarget();
-
-            if (target.Length == 0)
+            string path = ManualPinPath();
+            if (path.Length == 0)
             {
-                if (current.Length == 0)
-                {
-                    Toast(I18n.T("boost.pin.none"));
-                    return;
-                }
-                target = current;   // 游戏没在跑时,再点一次解除
+                if (current.Length == 0) { Toast(I18n.T("boost.pin.none")); return; }
+                // 没有运行目标时仍允许解绑旧锁定项。
+                PinGameTarget(current, GameIdentity.FileStem(current), true);
             }
-
-            if (current.Length > 0 && string.Equals(target, current, StringComparison.OrdinalIgnoreCase))
-            {
-                St.BoostPin = "";
-                SaveSettingsSoon();
-                SyncManualTargets();
-                Toast(I18n.T("toast.pin.off"));
-            }
-            else
-            {
-                St.BoostPin = target.ToLowerInvariant();
-                SaveSettingsSoon();
-                SyncManualTargets();
-                int pid = FrameForge.Sys.Monitor.FindProcessByName(St.BoostPin);
-                string title = pid > 0 ? GameDb.Title(pid, St.BoostPin) : St.BoostPin;
-                if (title.Length == 0) title = St.BoostPin;
-                Toast(I18n.T("toast.pin.on", title));
-            }
-            if (boostPage != null) boostPage.SyncPin();
+            else PinGameTarget(path, GameIdentity.FileStem(path), false);
         }
 
         /// <summary>
@@ -390,7 +362,8 @@ namespace FrameForge.UI
             }
             St.GameBlock = string.Join(",", names.ToArray());
             // 锁定和排除互斥:既然说了它不是游戏,就不能再当加速目标。
-            if (string.Equals(St.BoostPin, target, StringComparison.OrdinalIgnoreCase)) St.BoostPin = "";
+            string targetPath = ManualPinPath();
+            if (targetPath.Length > 0 && string.Equals(PinnedGamePath(), targetPath, StringComparison.OrdinalIgnoreCase)) St.BoostPin = "";
             // 正在加速这个误判程序的话先还原,别把系统设置留在它身上。
             if (Boost != null && Boost.Active
                 && string.Equals(Boost.GameName, target, StringComparison.OrdinalIgnoreCase))
@@ -431,18 +404,21 @@ namespace FrameForge.UI
         /// 「我的游戏」页里锁定/取消一款游戏:与加速页的锁定共用同一个 BoostPin。
         /// 返回 true 表示现在是锁定状态。
         /// </summary>
-        public bool PinGame(string procName)
+        public bool PinGame(InstalledGame game)
         {
-            string n = (procName ?? "").Trim().ToLowerInvariant();
-            if (n.EndsWith(".exe", StringComparison.Ordinal)) n = n.Substring(0, n.Length - 4);
-            if (n.Length == 0) return false;
+            if (game == null) return false;
+            string path = GameIdentity.FullPath(game.ExePath);
+            return path.Length > 0 && PinGameTarget(path, game.Name, false);
+        }
 
-            bool on = !string.Equals(St.BoostPin, n, StringComparison.OrdinalIgnoreCase);
-            St.BoostPin = on ? n : "";
+        private bool PinGameTarget(string path, string title, bool forceUnpin)
+        {
+            bool on = !forceUnpin && !string.Equals(PinnedGamePath(), path, StringComparison.OrdinalIgnoreCase);
+            St.BoostPin = on ? path : "";
             SaveSettingsSoon();
             SyncManualTargets();
             if (boostPage != null) boostPage.SyncPin();
-            Toast(I18n.T(on ? "games.pin.on" : "games.pin.off", n));
+            Toast(I18n.T(on ? "games.pin.on" : "games.pin.off", title));
             return on;
         }
 
@@ -464,7 +440,8 @@ namespace FrameForge.UI
                 boostPage.SetResult(I18n.T("boost.result.empty"));
             }
             if (wasActive) OsdToast("osd.boost_off");
-            if (notify) Toast(I18n.T("toast.restored"));
+            if (notify) Toast(I18n.T(BoostJournal.HasPending(OwnerKind.ONE_SHOT)
+                ? "toast.restore.warn" : "toast.restored"));
             RebuildTrayMenu();
         }
 
@@ -507,9 +484,8 @@ namespace FrameForge.UI
             {
                 // 锁定后只加速指定的游戏:它在后台、窗口不可见也照样认,
                 // 桌面上的触摸键盘/其他全屏程序不会被顺手加速。
-                gamePid = FrameForge.Sys.Monitor.FindProcessByName(St.BoostPin);
+                gamePid = FindPinnedProcess(out gameName);
                 if (gamePid <= 0) return;
-                gameName = St.BoostPin;
             }
             else
             {
@@ -524,8 +500,7 @@ namespace FrameForge.UI
             try { exePath = Native.ProcessPath(gamePid); }
             catch { }
 
-            GameProfile prof = Profiles != null
-                ? Profiles.Find(gameName, exePath, ProfileDisplayName(gamePid, gameName, s)) : null;
+            GameProfile prof = FindGameProfile(gamePid, gameName, exePath, s);
             BoostPlan plan = prof != null ? prof.Plan() : St.Plan();
             // 方案 game-profile §3.2/§6 + roadmap 隐性缺陷 3：命中专属策略时档位来自
             // prof.PriorityLevel（已落库），不再用全局 St.BoostPriorityLevel 隐性覆盖。
@@ -538,7 +513,7 @@ namespace FrameForge.UI
             plan.IdealCpu = false;
             if (!plan.Any) return;
 
-            ApplyGameOverrides(prof);
+            CorePolicy? policy = GameRuntimeOverrides.CorePolicyFor(prof);
 
             lastAutoPid = gamePid;
             boosting = true;
@@ -547,15 +522,16 @@ namespace FrameForge.UI
             BoostResult[] box = new BoostResult[1];
             ThreadPool.QueueUserWorkItem(delegate
             {
-                try { box[0] = Boost.Apply(plan, gamePid, gameName); }
+                try { if (!trimShutdown) box[0] = Boost.Apply(plan, gamePid, gameName, policy); }
                 catch (Exception ex) { Log.Write("auto boost: " + ex.Message); }
 
                 Post(delegate
                 {
                     boosting = false;
                     BoostResult r = box[0];
-                    if (r != null && r.Ok)
+                    if (r != null && r.Ok && !trimShutdown && Boost.Active && Boost.GamePid == gamePid)
                     {
+                        ApplyGameOverrides(prof);
                         string summary = ComposeResult(r);
                         StateHub.LastBoostResult = summary;
                         if (boostPage != null)
@@ -570,6 +546,8 @@ namespace FrameForge.UI
                     }
                     else
                     {
+                        if (r != null && !string.IsNullOrEmpty(r.Error))
+                            Toast(I18n.T(BoostFailureKey(r.Error)));
                         if (boostPage != null)
                         {
                             boostPage.SetBusy(false);
@@ -579,127 +557,6 @@ namespace FrameForge.UI
                     }
                 });
             });
-        }
-
-        private void ApplyGameOverrides(GameProfile prof)
-        {
-            if (prof == null || St == null) return;
-
-            if (!string.IsNullOrEmpty(prof.CorePolicy))
-            {
-                if (!hasSavedCorePolicy)
-                {
-                    savedCorePolicy = St.CorePolicy;
-                    hasSavedCorePolicy = true;
-                }
-                string mapped = prof.CorePolicy == "pcore" ? "pcorefirst" : prof.CorePolicy;
-                if (!string.Equals(St.CorePolicy, mapped, StringComparison.OrdinalIgnoreCase))
-                {
-                    St.CorePolicy = mapped;
-                    St.Save();
-                }
-            }
-
-            if (prof.FilterPreset >= 0)
-            {
-                if (!hasSavedFilter)
-                {
-                    savedFilterMode = St.FilterMode;
-                    savedFilterPreset = St.FilterPreset;
-                    savedFilterIntensity = St.FilterIntensity;
-                    hasSavedFilter = true;
-                }
-                if (prof.FilterPreset == 0)
-                {
-                    St.FilterMode = 0;
-                }
-                else
-                {
-                    St.FilterPreset = prof.FilterPreset;
-                    if (prof.FilterIntensity >= 0) St.FilterIntensity = prof.FilterIntensity;
-                    if (St.FilterMode == 0) St.FilterMode = 1;
-                }
-                ApplyFilter(true);
-            }
-
-            if (prof.OverlayMode >= 0)
-            {
-                if (!hasSavedOverlay)
-                {
-                    savedOverlayOn = St.OverlayOn;
-                    hasSavedOverlay = true;
-                }
-                St.OverlayOn = prof.OverlayMode == 1;
-                SyncOverlay();
-            }
-        }
-
-        private void RestoreGameOverrides()
-        {
-            if (St == null) return;
-
-            if (hasSavedCorePolicy)
-            {
-                St.CorePolicy = savedCorePolicy;
-                hasSavedCorePolicy = false;
-                St.Save();
-            }
-            if (hasSavedFilter)
-            {
-                St.FilterMode = savedFilterMode;
-                St.FilterPreset = savedFilterPreset;
-                St.FilterIntensity = savedFilterIntensity;
-                hasSavedFilter = false;
-                ApplyFilter(true);
-            }
-            if (hasSavedOverlay)
-            {
-                St.OverlayOn = savedOverlayOn;
-                hasSavedOverlay = false;
-                SyncOverlay();
-            }
-        }
-
-        /// <summary>优先取「我的游戏」里的显示名，确保旧版弹窗保存的显示名节可以回退命中。</summary>
-        private string ProfileDisplayName(int pid, string gameName, SysSample sample)
-        {
-            string key = ProfileStore.NormalizeKey(gameName);
-            if (key.Length == 0) return "";
-            for (int i = 0; i < St.MyGames.Count; i++)
-            {
-                InstalledGame game = St.MyGames[i];
-                if (game != null && game.Name.Length > 0
-                    && string.Equals(ProfileStore.NormalizeKey(game.ProcName), key, StringComparison.Ordinal))
-                    return game.Name;
-            }
-            if (sample != null && sample.GamePid == pid && sample.GameTitle.Length > 0)
-                return sample.GameTitle;
-            return GameDb.Title(pid, key);
-        }
-
-        /// <summary>把本次加速项记到该游戏的小写进程键下,下次启动自动套用。</summary>
-        private void SaveProfile(string game, BoostPlan plan, string displayName)
-        {
-            string key = ProfileStore.NormalizeKey(game);
-            if (Profiles == null || plan == null || key.Length == 0) return;
-            GameProfile p = Profiles.Find(key, displayName);
-            if (p == null) p = new GameProfile();
-            // 旧显示名策略在写回时原位迁移；显示名仅作为展示/兼容别名保留。
-            p.Name = key;
-            if (!string.IsNullOrEmpty(displayName)) p.DisplayName = displayName;
-            p.Priority = plan.Priority;
-            p.PowerPlan = plan.PowerPlan;
-            p.Timer = plan.Timer;
-            p.Dvr = plan.Dvr;
-            p.Memory = plan.Memory;
-            p.Background = plan.Background;
-            p.Affinity = plan.Affinity;
-            p.Irq = plan.Irq;
-            p.Cores = plan.Cores;
-            // 方案 §6：档位随策略写回，保证下次自动加速不会退回全局档位。
-            p.PriorityLevel = Math.Max(0, Math.Min(4, plan.PriorityLevel));
-            Profiles.Save(p);
-            Profiles.RemoveLegacy(p.Name, displayName);
         }
 
         /// <summary>
@@ -762,7 +619,7 @@ namespace FrameForge.UI
             try
             {
                 SessionBaseline baseline = Sessions != null
-                    ? Sessions.BaselineFor(r.Exe, r.Id, 10)
+                    ? Sessions.BaselineFor(r, 10)
                     : null;
                 var f = new ReportForm(r, baseline, delegate { RestoreFromTray(); ShowPage(4); });
                 f.Show();
@@ -774,7 +631,9 @@ namespace FrameForge.UI
 
         public void ToggleOverlay()
         {
-            St.OverlayOn = !St.OverlayOn;
+            bool desired = !EffectiveOverlayOn;
+            runtimeOverrides = runtimeOverrides.WithoutOverlay();
+            St.OverlayOn = desired;
             St.Save();
             SyncOverlay();
             Toast(St.OverlayOn ? I18n.T("toast.overlay.on") : I18n.T("toast.overlay.off"));
@@ -784,10 +643,10 @@ namespace FrameForge.UI
 
         public void SyncOverlay()
         {
-            if (Ov == null) return;
-            // 截图进行时先收起来:置顶窗口每 200ms 重画一次,既会拖慢截图的取色层,
-            // 也会把帧率文字一起截进图里。
-            bool show = !captureGuard && St.OverlayOn && (lastFullscreen || !St.OverlayLocked);
+            if (Ov == null || colorsClosing) return;
+            // Suppression is independent of the wanted setting. Changes made while
+            // capturing are recorded, but Overlay won't render until unsuppressed.
+            bool show = EffectiveOverlayOn && (lastFullscreen || !St.OverlayLocked);
             if (show)
             {
                 Ov.ApplySettings();
@@ -811,34 +670,27 @@ namespace FrameForge.UI
         /// <summary>force=true 表示用户刚手动切换,跳过放大镜的冷却期立即生效。</summary>
         public void ApplyFilter(bool force)
         {
-            bool isGame = Mon != null && Mon.Current != null && Mon.Current.Fullscreen;
-            int gamePid = Mon != null && Mon.Current != null ? Mon.Current.GamePid : -1;
-            try
-            {
-                // 截图工具在抓屏:只推恒等矩阵不够,放大镜的整条效果链还挂在 DWM 上,
-                // Win+Shift+S 的取色层会和它抢同一帧,整屏就卡住。这里直接把放大镜卸掉,
-                // 工具栏收起后由守卫重新装回来。
-                if (captureGuard) Sys.Filter.Suspend();
-                else Sys.Filter.ApplySettings(St, isGame, gamePid, force);
-            }
+            if (colorsClosing || captureGuard) return;
+            SysSample sample = Mon == null ? null : Mon.Current;
+            bool isGame = sample != null && sample.Fullscreen;
+            int gamePid = sample == null ? -1 : sample.GamePid;
+            try { Sys.Filter.ApplySettings(EffectiveFilterSettings(), isGame, gamePid, force); }
             catch (Exception ex) { Log.Write("filter: " + ex.Message); }
         }
 
         /// <summary>Ctrl+Alt+F:在游戏里直接开关画面滤镜,不用切回主界面。</summary>
         public void ToggleFilter()
         {
-            if (!Sys.Filter.Supported)
-            {
-                Toast(I18n.T("flt.unsupported"));
-                return;
-            }
-            if (St.FilterMode == 0)
+            if (colorsClosing) return;
+            int effectiveMode = EffectiveFilterSettings().FilterMode;
+            EndGameFilterOverride();
+            if (effectiveMode == 0)
             {
                 St.FilterMode = lastFilterMode > 0 ? lastFilterMode : 2;
             }
             else
             {
-                lastFilterMode = St.FilterMode;
+                lastFilterMode = effectiveMode;
                 St.FilterMode = 0;
             }
             St.Save();
@@ -856,14 +708,21 @@ namespace FrameForge.UI
             trimming = true;
             if (boostPage != null) boostPage.SetTrimBusy(true);
 
-            int gamePid = -1;
-            SysSample s = Mon.Current;
-            if (s != null && s.GameRecent) gamePid = s.GamePid;
-
             ThreadPool.QueueUserWorkItem(delegate
             {
                 OptimizeResult r = null;
-                try { r = MemEngine.Optimize(OptimizeLevel.Standard, gamePid, null, gamePid <= 0); }
+                try
+                {
+                    if (trimShutdown) return;
+                    SysSample latest = Mon.Current;
+                    int gamePid = latest != null && latest.GameRecent ? latest.GamePid : -1;
+                    if (gamePid <= 0)
+                    {
+                        string ignored;
+                        gamePid = BoostEngine.DetectGamePid(out ignored);
+                    }
+                    r = MemEngine.Optimize(OptimizeLevel.Standard, gamePid, null, gamePid <= 0);
+                }
                 catch (Exception ex) { Log.Write("trim: " + ex.Message); }
 
                 string text;
@@ -880,14 +739,15 @@ namespace FrameForge.UI
                         boostPage.SetTrimBusy(false);
                         if (r != null && r.Released > 0) boostPage.SetResult(text);
                     }
-                    if (r != null && r.Released > 0) Toast(I18n.T("toast.mem", Fmt.Bytes((ulong)r.Released)));
+                    if (r != null && r.Deferred) Toast(I18n.T("trim.deferred"));
+                    else if (r != null && r.Released > 0) Toast(I18n.T("toast.mem", Fmt.Bytes((ulong)r.Released)));
                 });
             });
         }
 
         private void AutoTrim(SysSample s)
         {
-            if (!St.MemAuto || trimming || s.RamPct < 0) return;
+            if (trimShutdown || !St.MemAuto || trimming || s.RamPct < 0) return;
             // 游戏在跑时不清缓存、不清待命列表:刚加载的资源被赶出去后要重新读盘,
             // 表现就是每隔两分钟卡一下。等退出游戏后再维护。
             if (s.GameRecent || (Boost != null && Boost.Active)) return;
@@ -908,12 +768,28 @@ namespace FrameForge.UI
                 if (s.RamPct < St.MemThreshold) return;
                 if ((now - lastAutoTrim).TotalSeconds < 120) return;
             }
-            lastAutoTrim = now;
-            ThreadPool.QueueUserWorkItem(delegate
+            if (System.Threading.Interlocked.CompareExchange(ref autoTrimQueued, 1, 0) != 0) return;
+            if (!ThreadPool.QueueUserWorkItem(delegate
             {
-                try { MemEngine.SmartClean(null); }
+                try
+                {
+                    OptimizeResult result = MemEngine.SmartClean(null, CanAutoTrimNow);
+                    if (!result.Deferred) Post(delegate { lastAutoTrim = DateTime.UtcNow; });
+                }
                 catch (Exception ex) { Log.Write("autotrim: " + ex.Message); }
-            });
+                finally { System.Threading.Interlocked.Exchange(ref autoTrimQueued, 0); }
+            })) System.Threading.Interlocked.Exchange(ref autoTrimQueued, 0);
+        }
+
+        private bool CanAutoTrimNow()
+        {
+            if (trimShutdown || trimming || St == null || !System.Threading.Volatile.Read(ref St.MemAuto)
+                || (Boost != null && Boost.Active)) return false;
+            SysSample latest = Mon == null ? null : Mon.Current;
+            if (latest == null || latest.RamPct < 0 || latest.GameRecent) return false;
+            if (St.MemAutoMode != "interval" && latest.RamPct < St.MemThreshold) return false;
+            string name;
+            return BoostEngine.DetectGamePid(out name) <= 0;
         }
 
         // ---------------- 帧率组件 ----------------
@@ -958,72 +834,45 @@ namespace FrameForge.UI
 
         // ---------------- 常规 ----------------
 
+        private AutostartWorker autostart;
+
+        internal AutostartWorker AutoStartup
+        {
+            get
+            {
+                if (autostart == null)
+                    autostart = new AutostartWorker(new WindowsAutostart(Application.ExecutablePath),
+                        delegate(Action work) { ThreadPool.QueueUserWorkItem(delegate { work(); }); },
+                        delegate { Post(OnAutostartChecked); });
+                return autostart;
+            }
+        }
+
+        private void OnAutostartChecked()
+        {
+            if (IsDisposed || autostart.Busy) return;
+            var result = autostart.Latest;
+            if (autostart.LatestChange)
+            {
+                // Keep the old ini key for older builds; this build always shows the live result.
+                if (result.State == AutostartState.On || result.State == AutostartState.Off)
+                {
+                    St.Autostart = result.State == AutostartState.On;
+                    St.Save();
+                }
+                if (result.Failed)
+                {
+                    Log.Warn("autostart: " + result.Detail);
+                    Toast(I18n.T("set.autostart.verify"));
+                }
+            }
+            if (setPage != null) setPage.UpdateAutostart();
+        }
+
         public void SetAutostart(bool on)
         {
-            // 程序要求管理员权限,注册表 Run 项在登录时提不起权会被系统直接跳过,
-            // 所以自启改用计划任务(登录触发 + 最高权限);建不起来再退回 Run 项。
-            string exePath = Application.ExecutablePath;
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                try
-                {
-                    if (on)
-                    {
-                        bool made = RunSchtasks("/Create /F /TN \"FrameForge\" /TR \"\\\""
-                            + exePath + "\\\" --minimized\" /SC ONLOGON /RL HIGHEST");
-                        if (!made) WriteRunKey(true);
-                        return;
-                    }
-                    RunSchtasks("/Delete /F /TN \"FrameForge\"");
-                    WriteRunKey(false);
-                }
-                catch (Exception ex)
-                {
-                    Log.Write("autostart task: " + ex.Message);
-                    if (IsHandleCreated && !IsDisposed)
-                    {
-                        try
-                        {
-                            BeginInvoke((MethodInvoker)delegate
-                            {
-                                if (!IsDisposed) Toast(ex.Message);
-                            });
-                        }
-                        catch { }
-                    }
-                }
-            });
-        }
-
-        private static void WriteRunKey(bool on)
-        {
-            try
-            {
-                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(
-                    @"Software\Microsoft\Windows\CurrentVersion\Run", true))
-                {
-                    if (k == null) return;
-                    if (on) k.SetValue("FrameForge", "\"" + Application.ExecutablePath + "\" --minimized");
-                    else k.DeleteValue("FrameForge", false);
-                }
-            }
-            catch (Exception ex) { Log.Write("autostart: " + ex.Message); }
-        }
-
-        private static bool RunSchtasks(string args)
-        {
-            try
-            {
-                var psi = new System.Diagnostics.ProcessStartInfo(Native.System32("schtasks.exe"), args);
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                using (System.Diagnostics.Process p = System.Diagnostics.Process.Start(psi))
-                {
-                    if (!p.WaitForExit(5000)) return false;
-                    return p.ExitCode == 0;
-                }
-            }
-            catch { return false; }
+            AutoStartup.Enqueue(on);
+            if (setPage != null) setPage.UpdateAutostart();
         }
 
         public void OpenLogFolder()
@@ -1063,29 +912,72 @@ namespace FrameForge.UI
 
         private void RegisterHotkeys()
         {
-            // Ctrl+Alt+B 一键加速/还原,Ctrl+Alt+O 切换叠加层,Ctrl+Alt+F 开关滤镜
-            Native.RegisterHotKey(Handle, HotkeyBoost, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x42);
-            Native.RegisterHotKey(Handle, HotkeyOverlay, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x4F);
-            Native.RegisterHotKey(Handle, HotkeyFilter, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x46);
+            if (shortcuts != null || St == null || !IsHandleCreated) return;
+            IntPtr window = Handle;
+            shortcuts = new HotkeyBindings(delegate(int id, HotkeyGesture combination)
+            {
+                if (Native.RegisterHotKey(window, id, combination.Modifiers | MOD_NOREPEAT, combination.Key)) return 0;
+                int err = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+                return err == 0 ? HotkeyBindings.Unbound : err;
+            }, delegate(int id)
+            {
+                if (!Native.UnregisterHotKey(window, id)) throw new InvalidOperationException("unregister hotkey " + id);
+            });
+            for (int i = 1; i <= 3; i++)
+            {
+                HotkeyGesture current;
+                if (HotkeyGesture.TryParse(St.Hotkey(i), out current)) shortcuts.Initial(i, current);
+                int error = shortcuts.ErrorFor(i);
+                if (error != 0) Log.Warn("hotkey " + St.Hotkey(i) + " registration failed: " + error);
+            }
+            if (setPage != null) setPage.UpdateHotkeys();
         }
 
         private void UnregisterHotkeys()
         {
-            if (!IsHandleCreated) return;
-            try
+            if (shortcuts == null) return;
+            try { shortcuts.Dispose(); }
+            finally { shortcuts = null; }
+        }
+
+        internal int HotkeyError(int action)
+        { return shortcuts == null ? HotkeyBindings.Unbound : shortcuts.ErrorFor(action); }
+
+        internal void RebindHotkey(int action)
+        {
+            string text;
+            if (!DialogBox.Prompt(this, I18n.T("set.hotkey.edit"), I18n.T("set.hotkey.prompt"), St.Hotkey(action), out text))
+                return;
+            HotkeyGesture next;
+            if (!HotkeyGesture.TryParse(text, out next)) { Toast(I18n.T("set.hotkey.invalid")); return; }
+            string nextText = next.ToString();
+            for (int other = 1; other <= 3; other++)
+                if (other != action && string.Equals(nextText, St.Hotkey(other), StringComparison.Ordinal))
+                { Toast(I18n.T("set.hotkey.inuse")); return; }
+            RegisterHotkeys();
+            if (shortcuts == null) { Toast(I18n.T("set.hotkey.unavailable")); return; }
+            int error = shortcuts.Bind(action, next, delegate
             {
-                Native.UnregisterHotKey(Handle, HotkeyBoost);
-                Native.UnregisterHotKey(Handle, HotkeyOverlay);
-                Native.UnregisterHotKey(Handle, HotkeyFilter);
-            }
-            catch { }
+                string prior = St.Hotkey(action);
+                St.SetHotkey(action, nextText);
+                St.Save();
+                if (St.PersistenceError == null) return true;
+                St.SetHotkey(action, prior);
+                return false;
+            });
+            if (setPage != null) setPage.UpdateHotkeys();
+            if (error == 0) return;
+            if (error == HotkeyBindings.Conflict) Toast(I18n.T("set.hotkey.inuse"));
+            else if (error == HotkeyBindings.SaveFailed) Toast(I18n.T("set.hotkey.notsaved"));
+            else Toast(I18n.T("set.hotkey.error", error));
         }
 
         private void HandleHotkey(int id)
         {
-            if (id == HotkeyBoost) ApplyBoost();
-            else if (id == HotkeyOverlay) ToggleOverlay();
-            else if (id == HotkeyFilter) ToggleFilter();
+            int action = shortcuts == null ? 0 : shortcuts.Resolve(id);
+            if (action == HotkeyBoost) ApplyBoost();
+            else if (action == HotkeyOverlay) ToggleOverlay();
+            else if (action == HotkeyFilter) ToggleFilter();
         }
     }
 }

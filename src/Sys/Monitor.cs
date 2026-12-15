@@ -21,6 +21,8 @@ namespace FrameForge.Sys
         public double GpuPowerLimit = -1;
         public ulong VramUsed;
         public ulong VramTotal;
+        public bool VramKnown;
+        public bool VramAllAdapters;
 
         public ulong RamUsed;
         public ulong RamTotal;
@@ -45,6 +47,7 @@ namespace FrameForge.Sys
         public string GpuThrottle = "";
         public bool GpuFromNvml;
         public bool GpuFromAmd;
+        public bool GpuFromWindows;
     }
 
     /// <summary>每秒采样一次 CPU / GPU / 内存 / 网速 / 前台应用。单线程,开销极低。</summary>
@@ -56,14 +59,17 @@ namespace FrameForge.Sys
         private readonly PdhCounter gpuMem;
         private readonly Nvml nvml;
         private readonly AmdGpu amd;
+        private DateTime nextAlternateGpuProbe;
         private readonly List<NetworkInterface> nics = new List<NetworkInterface>();
         private int nicsDirty;
         private Thread thread;
         private Thread winEventThread;
-        private uint winEventThreadId;
-        private WinEventNative.WinEventDelegate winEventDelegate;
-        private IntPtr winEventHook;
+        private readonly object lifecycle = new object();
         private readonly AutoResetEvent wakeEvent = new AutoResetEvent(false);
+        private readonly ManualResetEvent stopEvent = new ManualResetEvent(false);
+        private readonly Func<SysSample> testSample;
+        private readonly Action testRelease;
+        private bool disposed, nativeReleased, handlesReleased;
         private volatile bool running;
         private long lastIdle, lastKernel, lastUser;
         private long lastRx, lastTx;
@@ -92,108 +98,39 @@ namespace FrameForge.Sys
         private static string pinnedGame = "";
         private static readonly HashSet<string> blockedGames =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        private static readonly HashSet<string> knownGames =
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        // 手动添加的 exe 名不做 IsUtilityName 拦截；安装目录树用于匹配启动器与 *-Win64-Shipping 不同名的问题。
-        private static readonly HashSet<string> manualKnownGames =
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        private static readonly List<string> knownGameDirs = new List<string>();
-        private static readonly Dictionary<string, string> myGameDirsByName =
-            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private static GameIdentity.Index gameIndex = new GameIdentity.Index(null);
         private static readonly object manualLock = new object();
 
-        /// <summary>同步「锁定游戏」与「不是游戏」两个名单,进程名大小写不敏感、可带 .exe。</summary>
+        /// <summary>新版沿用 boostPin 字段保存绝对路径；旧进程名只在库内唯一绑定时使用。</summary>
         public static void SetManualTargets(string pin, string[] blocked)
         {
-            string p = CleanProcName(pin);
             lock (manualLock)
             {
-                pinnedGame = p;
+                pinnedGame = (pin ?? "").Trim();
                 blockedGames.Clear();
                 if (blocked != null)
-                {
-                    for (int i = 0; i < blocked.Length; i++)
+                    foreach (string name in blocked)
                     {
-                        string b = CleanProcName(blocked[i]);
-                        if (b.Length > 0) blockedGames.Add(b);
+                        string n = CleanProcName(name);
+                        if (n.Length > 0) blockedGames.Add(n);
                     }
-                }
             }
         }
 
-        /// <summary>同步「我的游戏」名单（含 exe 路径与来源）:同时索引进程名与安全游戏目录，彻底解决启动器与本体 exe 不一致的问题。</summary>
         public static void SetMyGames(InstalledGame[] games)
         {
-            lock (manualLock)
-            {
-                knownGames.Clear();
-                manualKnownGames.Clear();
-                knownGameDirs.Clear();
-                myGameDirsByName.Clear();
-                if (games == null) return;
-
-                var dirSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                for (int i = 0; i < games.Length; i++)
-                {
-                    InstalledGame g = games[i];
-                    if (g == null) continue;
-                    bool manual = string.Equals(g.Source, "manual", StringComparison.OrdinalIgnoreCase);
-                    string n = CleanProcName(g.ProcName);
-                    if (n.Length == 0 && !string.IsNullOrEmpty(g.ExePath))
-                    {
-                        try { n = CleanProcName(System.IO.Path.GetFileNameWithoutExtension(g.ExePath)); }
-                        catch { n = ""; }
-                    }
-
-                    if (n.Length > 0 && !string.Equals(n, "frameforge", StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (manual)
-                        {
-                            manualKnownGames.Add(n);
-                            knownGames.Add(n);
-                        }
-                        else if (!IsNonGameName(n) && !IsUtilityName(n))
-                        {
-                            knownGames.Add(n);
-                        }
-                    }
-
-                    if (!string.IsNullOrEmpty(g.ExePath))
-                    {
-                        string root = GameDb.InferGameRoot(g.ExePath);
-                        string prefix = NormalizeDirPrefix(root);
-                        if (prefix.Length > 0)
-                        {
-                            if (dirSet.Add(prefix)) knownGameDirs.Add(prefix);
-                            if (n.Length > 0) myGameDirsByName[n] = prefix;
-                        }
-                    }
-                }
-            }
+            var next = new GameIdentity.Index(games);
+            lock (manualLock) gameIndex = next;
         }
 
-        /// <summary>同步「我的游戏」名单（仅进程名兼容重载）。</summary>
+        /// <summary>只接受明确的旧版无路径条目，不会把有路径条目降成同名通配。</summary>
         public static void SetMyGames(string[] names)
         {
-            if (names == null || names.Length == 0)
-            {
-                SetMyGames(new InstalledGame[0]);
-                return;
-            }
-            var arr = new InstalledGame[names.Length];
+            if (names == null) { SetMyGames((InstalledGame[])null); return; }
+            var games = new InstalledGame[names.Length];
             for (int i = 0; i < names.Length; i++)
-            {
-                arr[i] = new InstalledGame { Name = names[i], ExePath = (names[i] ?? "") + ".exe", Source = "reg" };
-            }
-            SetMyGames(arr);
-        }
-
-        private static string NormalizeDirPrefix(string dir)
-        {
-            if (string.IsNullOrEmpty(dir)) return "";
-            string s = dir.Trim().Replace('/', '\\').TrimEnd('\\').ToLowerInvariant();
-            if (s.Length <= 2) return "";
-            return s + "\\";
+                games[i] = new InstalledGame { Name = names[i], ExePath = (names[i] ?? "") + ".exe", Source = "reg" };
+            SetMyGames(games);
         }
 
         private static bool IsHelperBinaryName(string lowerName)
@@ -211,77 +148,82 @@ namespace FrameForge.Sys
                 || lowerName.StartsWith("unins", StringComparison.Ordinal);
         }
 
-        /// <summary>判断是否命中「我的游戏」名单（支持直接进程名匹配与游戏安装根目录树匹配）。</summary>
+        /// <summary>按可验证安装位置识别；与反作弊、辅助进程和显式排除互斥。</summary>
         public static bool IsKnownGame(int pid, string procName, string procPath)
         {
             string n = CleanProcName(procName);
-            if (string.Equals(n, "frameforge", StringComparison.OrdinalIgnoreCase)) return false;
-            if (IsBlockedName(n)) return false;
-            if (n.Length > 0 && ProcessGuardList.IsAntiCheat(n)) return false;
-
+            if (n == "frameforge" || IsBlockedName(n) || ProcessGuardList.IsAntiCheat(n)) return false;
             string path = procPath ?? "";
             if (path.Length == 0 && pid > 0) path = Native.ProcessPath(pid);
-            if (path.Length > 0 && ProcessGuardList.IsAntiCheatPath(path)) return false;
-
-            lock (manualLock)
-            {
-                if (n.Length > 0 && manualKnownGames.Contains(n)) return true;
-                if (n.Length > 0 && knownGames.Contains(n)) return true;
-
-                if (path.Length > 0 && knownGameDirs.Count > 0)
-                {
-                    if (n.Length > 0 && (IsHelperBinaryName(n) || IsUtilityName(n)
-                        || string.Equals(n, "start_protected_game", StringComparison.OrdinalIgnoreCase)
-                        || IsNonGameName(n)))
-                        return false;
-                    string low = path.Replace('/', '\\').ToLowerInvariant();
-                    for (int i = 0; i < knownGameDirs.Count; i++)
-                    {
-                        if (low.StartsWith(knownGameDirs[i], StringComparison.Ordinal))
-                            return true;
-                    }
-                }
-            }
-            return false;
+            if (ProcessGuardList.IsAntiCheatPath(path)) return false;
+            GameIdentity.Index index;
+            lock (manualLock) index = gameIndex;
+            InstalledGame g = index.Find(path);
+            if (g == null) return index.LegacyName(n) && !IsNonGameName(n) && !IsUtilityName(n);
+            if (string.Equals(g.Source, "manual", StringComparison.OrdinalIgnoreCase)
+                && GameIdentity.FullPath(g.ExePath) == GameIdentity.FullPath(path)) return true;
+            return !IsUnsafeGameCandidate(n);
         }
 
-        private static bool IsKnownGameName(string name)
+        private static bool IsUnsafeGameCandidate(string n)
         {
-            return IsKnownGame(-1, name, "");
+            return n == "frameforge" || n == "start_protected_game" || ProcessGuardList.IsAntiCheat(n)
+                || IsHelperBinaryName(n) || IsUtilityName(n) || IsNonGameName(n);
         }
 
         private static string CleanProcName(string name)
         {
-            string s = (name ?? "").Trim().ToLowerInvariant();
-            if (s.EndsWith(".exe")) s = s.Substring(0, s.Length - 4);
-            return s;
-        }
-
-        private static bool IsPinnedName(string name)
-        {
-            if (string.IsNullOrEmpty(name)) return false;
-            lock (manualLock) return pinnedGame.Length > 0 && pinnedGame == name.ToLowerInvariant();
+            return GameIdentity.FileStem(name);
         }
 
         private static bool IsPinnedMatch(int pid, string name, string procPath)
         {
             string n = CleanProcName(name);
-            string pinDir = "";
-            lock (manualLock)
-            {
-                if (pinnedGame.Length == 0) return false;
-                if (n.Length > 0 && pinnedGame == n) return true;
-                myGameDirsByName.TryGetValue(pinnedGame, out pinDir);
-            }
-            if (string.IsNullOrEmpty(pinDir)) return false;
-            if (n.Length > 0 && (ProcessGuardList.IsAntiCheat(n) || IsHelperBinaryName(n)
-                || IsUtilityName(n) || IsNonGameName(n)
-                || string.Equals(n, "start_protected_game", StringComparison.OrdinalIgnoreCase)))
-                return false;
+            if (IsBlockedName(n) || IsUnsafeGameCandidate(n)) return false;
             string path = procPath ?? "";
             if (path.Length == 0 && pid > 0) path = Native.ProcessPath(pid);
-            if (path.Length == 0 || ProcessGuardList.IsAntiCheatPath(path)) return false;
-            return path.Replace('/', '\\').ToLowerInvariant().StartsWith(pinDir, StringComparison.Ordinal);
+            if (ProcessGuardList.IsAntiCheatPath(path)) return false;
+            string pin;
+            GameIdentity.Index index;
+            lock (manualLock) { pin = pinnedGame; index = gameIndex; }
+            return index.MatchPin(pin, path);
+        }
+
+        internal static int FindPinnedProcess(out string name)
+        {
+            name = "";
+            string pin;
+            GameIdentity.Index index;
+            lock (manualLock) { pin = pinnedGame; index = gameIndex; }
+            if (index.PinPath(pin).Length == 0) return -1;
+
+            Process[] all;
+            try { all = Process.GetProcesses(); }
+            catch { return -1; }
+            int pid = -1;
+            int bestScore = -1;
+            try
+            {
+                foreach (Process p in all)
+                {
+                    try
+                    {
+                        if (p.Id <= 4) continue;
+                        string n = CleanProcName(p.ProcessName);
+                        if (IsBlockedName(n) || IsUnsafeGameCandidate(n)) continue;
+                        string path = Native.ProcessPath(p.Id);
+                        if (path.Length == 0 || ProcessGuardList.IsAntiCheatPath(path) || !index.MatchPin(pin, path))
+                            continue;
+                        int score = p.MainWindowHandle != IntPtr.Zero ? 10 : 0;
+                        if (GameIdentity.FullPath(path) == index.PinPath(pin)) score += 1;
+                        if (score <= bestScore) continue;
+                        pid = p.Id; name = n; bestScore = score;
+                    }
+                    catch { }
+                }
+            }
+            finally { foreach (Process p in all) p.Dispose(); }
+            return pid;
         }
 
         private static bool IsBlockedName(string name)
@@ -317,6 +259,13 @@ namespace FrameForge.Sys
             Native.GetSystemTimes(out lastIdle, out lastKernel, out lastUser);
         }
 
+        // 自检通过阻塞的假采样验证所有权，不初始化驱动、计数器或 WinEvent hook。
+        private Monitor(Func<SysSample> testSample, Action testRelease)
+        {
+            this.testSample = testSample;
+            this.testRelease = testRelease;
+        }
+
         public string GpuName
         {
             get
@@ -329,73 +278,88 @@ namespace FrameForge.Sys
 
         public void Start()
         {
-            if (running) return;
-            running = true;
-            winEventDelegate = OnWinEvent;
-            winEventThread = new Thread(WinEventLoop);
-            winEventThread.IsBackground = true;
-            winEventThread.Name = "FrameForge.WinEvent";
-            winEventThread.Start();
+            lock (lifecycle)
+            {
+                if (running || disposed || thread != null || winEventThread != null) return;
+                running = true;
+                stopEvent.Reset();
+                try
+                {
+                    thread = new Thread(Loop);
+                    thread.IsBackground = true;
+                    thread.Name = "FrameForge.Monitor";
+                    thread.Priority = ThreadPriority.BelowNormal;
+                    thread.Start();
+                }
+                catch
+                {
+                    thread = null;
+                    running = false;
+                    throw;
+                }
 
-            thread = new Thread(Loop);
-            thread.IsBackground = true;
-            thread.Name = "FrameForge.Monitor";
-            thread.Priority = ThreadPriority.BelowNormal;
-            thread.Start();
+                // hook 不可用也继续按间隔采样。单元测试不进入这个系统调用路径。
+                if (testSample == null)
+                {
+                    try
+                    {
+                        winEventThread = new Thread(WinEventLoop);
+                        winEventThread.IsBackground = true;
+                        winEventThread.Name = "FrameForge.WinEvent";
+                        winEventThread.Start();
+                    }
+                    catch { winEventThread = null; }
+                }
+            }
         }
 
         public void Stop()
         {
+            lock (lifecycle) if (!disposed) RequestStopLocked();
+        }
+
+        private void RequestStopLocked()
+        {
             running = false;
-            try { wakeEvent.Set(); } catch { }
-            uint wetId = winEventThreadId;
-            if (wetId != 0)
+            if (!handlesReleased)
             {
-                try { WinEventNative.PostThreadMessage(wetId, WinEventNative.WM_QUIT, IntPtr.Zero, IntPtr.Zero); }
-                catch { }
-            }
-            Thread wt = winEventThread;
-            winEventThread = null;
-            if (wt != null)
-            {
-                try { wt.Join(600); }
-                catch { }
-            }
-            Thread t = thread;
-            thread = null;
-            if (t != null)
-            {
-                try { t.Join(1200); }
-                catch { }
+                stopEvent.Set();
+                wakeEvent.Set();
             }
         }
 
         private void OnWinEvent(IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
             int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
         {
-            try { wakeEvent.Set(); } catch { }
+            if (running) wakeEvent.Set();
         }
 
         private void WinEventLoop()
         {
-            winEventThreadId = WinEventNative.GetCurrentThreadId();
             IntPtr hook = IntPtr.Zero;
+            WinEventNative.WinEventDelegate callback = OnWinEvent;
             try
             {
+                if (!running) return;
                 hook = WinEventNative.SetWinEventHook(
                     WinEventNative.EVENT_SYSTEM_FOREGROUND,
                     WinEventNative.EVENT_SYSTEM_FOREGROUND,
-                    IntPtr.Zero,
-                    winEventDelegate,
-                    0, 0,
-                    WinEventNative.WINEVENT_OUTOFCONTEXT);
-                winEventHook = hook;
+                    IntPtr.Zero, callback, 0, 0, WinEventNative.WINEVENT_OUTOFCONTEXT);
                 if (hook == IntPtr.Zero) return;
-                WinEventNative.MSG msg;
-                while (running && WinEventNative.GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+                var stopHandles = new IntPtr[] { stopEvent.SafeWaitHandle.DangerousGetHandle() };
+                while (running)
                 {
-                    WinEventNative.TranslateMessage(ref msg);
-                    WinEventNative.DispatchMessage(ref msg);
+                    // 同时等待停止事件和消息，不依赖 PostThreadMessage 时队列已经创建。
+                    uint wait = WinEventNative.MsgWaitForMultipleObjectsEx(1, stopHandles, 0xffffffffu,
+                        WinEventNative.QS_ALLINPUT, WinEventNative.MWMO_INPUTAVAILABLE);
+                    if (wait != 1) break; // 0 = 停止；发生错误时也退出此可选 hook。
+                    WinEventNative.MSG msg;
+                    while (running && WinEventNative.PeekMessage(out msg, IntPtr.Zero, 0, 0, 1))
+                    {
+                        if (msg.message == WinEventNative.WM_QUIT) return;
+                        WinEventNative.TranslateMessage(ref msg);
+                        WinEventNative.DispatchMessage(ref msg);
+                    }
                 }
             }
             catch { }
@@ -405,23 +369,74 @@ namespace FrameForge.Sys
                 {
                     try { WinEventNative.UnhookWinEvent(hook); } catch { }
                 }
-                winEventHook = IntPtr.Zero;
-                winEventThreadId = 0;
+                GC.KeepAlive(callback);
+                lock (lifecycle)
+                {
+                    winEventThread = null;
+                    ReleaseEventsIfDoneLocked();
+                }
             }
         }
 
         private void Loop()
         {
-            while (running)
+            try
             {
-                try { Current = Sample(); }
-                catch (Exception ex) { Log.Write("monitor: " + ex.Message); }
-                Action<SysSample> cb = Updated;
-                if (cb != null) { try { cb(Current); } catch { } }
-                if (!running) break;
-                try { wakeEvent.WaitOne(1000); }
-                catch { break; }
+                while (running)
+                {
+                    try
+                    {
+                        SysSample sample = testSample == null ? Sample() : testSample();
+                        if (!running) break;
+                        Current = sample;
+                    }
+                    catch (Exception ex) { Log.Write("monitor: " + ex.Message); }
+                    if (!running) break;
+                    Action<SysSample> cb = Updated;
+                    if (cb != null) { try { cb(Current); } catch { } }
+                    if (!running) break;
+                    wakeEvent.WaitOne(1000);
+                }
             }
+            finally
+            {
+                bool release;
+                lock (lifecycle)
+                {
+                    thread = null;
+                    RequestStopLocked();
+                    release = ClaimNativeReleaseLocked();
+                    ReleaseEventsIfDoneLocked();
+                }
+                // 这里只有采样真退出了才会释放，不以 Join 超时视为已退出。
+                if (release) ReleaseNative();
+            }
+        }
+
+        private bool ClaimNativeReleaseLocked()
+        {
+            if (!disposed || thread != null || nativeReleased) return false;
+            nativeReleased = true;
+            return true;
+        }
+
+        private void ReleaseEventsIfDoneLocked()
+        {
+            if (!disposed || thread != null || winEventThread != null || handlesReleased) return;
+            handlesReleased = true;
+            wakeEvent.Dispose();
+            stopEvent.Dispose();
+        }
+
+        private void ReleaseNative()
+        {
+            if (testRelease != null) { testRelease(); return; }
+            try { cpuUtil.Dispose(); } catch { }
+            try { cpuUtility.Dispose(); } catch { }
+            try { gpuEngine.Dispose(); } catch { }
+            try { gpuMem.Dispose(); } catch { }
+            try { nvml.Dispose(); } catch { }
+            try { amd.Dispose(); } catch { }
         }
 
         private SysSample Sample()
@@ -444,65 +459,34 @@ namespace FrameForge.Sys
             if (s.Cpu < 0) s.Cpu = CpuByTimes();
 
             // ---- GPU ----
-            GpuSample g = nvml.Available ? nvml.Read() : null;
-            if (nvml.Available)
+            // 初始化≠传感器有效；NVML 故障后允许其它实际数据源继续工作。
+            GpuSample vendor = nvml.Available ? nvml.Read() : null;
+            bool nvidia = vendor != null && nvml.Available;
+            if (!nvidia)
             {
-                s.GpuFromNvml = true;
-                s.GpuName = g.Name;
-                s.Gpu = g.Util;
-                s.GpuTemp = g.Temp;
-                s.GpuClock = g.ClockCore;
-                s.GpuPower = g.Power;
-                s.GpuPowerLimit = g.PowerLimit;
-                s.VramUsed = g.MemUsed;
-                s.VramTotal = g.MemTotal;
-                if (g.ThrottleThermal) s.GpuThrottle = "THRM";
-                else if (g.ThrottlePower) s.GpuThrottle = "PWR";
+                if (!amd.Available && DateTime.UtcNow >= nextAlternateGpuProbe)
+                {
+                    nextAlternateGpuProbe = DateTime.UtcNow.AddSeconds(30);
+                    amd.Init();
+                }
+                vendor = amd.Available ? amd.Read() : null;
             }
-            else if (amd.Available)
-            {
-                // AMD 卡:NVML 完全不认,温度/频率/功耗走 ADL。
-                GpuSample a = amd.Read();
-                // 只有真读到过数值才算「有传感器」,否则健康检查会谎报可用。
-                s.GpuFromAmd = amd.Produced;
-                s.GpuName = a.Name.Length > 0 ? a.Name : GpuName;
-                s.GpuTemp = a.Temp;
-                s.GpuClock = a.ClockCore;
-                s.GpuPower = a.Power;
-            }
-            else
-            {
-                s.GpuName = GpuName;
-            }
-
-            // GPU Engine 计数器带 pid,即使 NVML 可用也要读:游戏识别用得到。
+            string[] engines = null;
+            double[] loads = null;
             if (gpuEngine.Valid)
             {
                 gpuEngine.Collect();
-                string[] names;
-                double[] vals;
-                gpuEngine.ReadNamed(out names, out vals);
-                UpdateGpuUsage(names, vals);
-                if (!nvml.Available)
-                {
-                    double sum = 0;
-                    for (int i = 0; i < vals.Length; i++) if (vals[i] > 0) sum += vals[i];
-                    if (sum > 0) s.Gpu = Clamp(sum, 0, 100);
-                }
+                gpuEngine.ReadNamed(out engines, out loads);
+                UpdateGpuUsage(engines, loads);
             }
-
-            // ---- 显存 ----
-            // 厂商 SDK 没给出容量时,总量从注册表读,已用量用 WDDM 的「专用显存」
-            // 计数器;这两条对 NVIDIA / AMD / Intel 都有效。
-            if (s.VramTotal == 0) s.VramTotal = GpuInfo.TotalVram();
-            if (s.VramUsed == 0 && gpuMem.Valid)
+            double[] dedicated = null;
+            if ((vendor == null || vendor.MemTotal == 0 || vendor.MemUsed > vendor.MemTotal) && gpuMem.Valid)
             {
                 gpuMem.Collect();
-                double[] mv = gpuMem.ReadArray();
-                double used = 0;
-                for (int i = 0; i < mv.Length; i++) if (mv[i] > 0) used += mv[i];
-                if (used > 0) s.VramUsed = (ulong)used;
+                dedicated = gpuMem.ReadArray();
             }
+            GpuTelemetry.Fill(s, vendor, nvidia,
+                (vendor != null && vendor.Name.Length > 0) ? vendor.Name : GpuName, engines, loads, dedicated);
 
             // ---- 内存 ----
             var ms = new Native.MEMORYSTATUSEX();
@@ -915,8 +899,7 @@ namespace FrameForge.Sys
             bool hasManual;
             lock (manualLock)
             {
-                hasManual = pinnedGame.Length > 0 || manualKnownGames.Count > 0
-                    || knownGames.Count > 0 || knownGameDirs.Count > 0;
+                hasManual = pinnedGame.Length > 0 || gameIndex.Count > 0;
             }
             if (!hasManual) return false;
 
@@ -1675,16 +1658,63 @@ namespace FrameForge.Sys
 
         public void Dispose()
         {
-            try { NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged; }
-            catch { }
-            Stop();
-            try { wakeEvent.Dispose(); } catch { }
-            cpuUtil.Dispose();
-            cpuUtility.Dispose();
-            gpuEngine.Dispose();
-            gpuMem.Dispose();
-            nvml.Dispose();
-            amd.Dispose();
+            bool release;
+            lock (lifecycle)
+            {
+                if (disposed) return;
+                disposed = true;
+                RequestStopLocked();
+                release = ClaimNativeReleaseLocked();
+                ReleaseEventsIfDoneLocked();
+            }
+            if (testSample == null)
+            {
+                try { NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged; }
+                catch { }
+            }
+            if (release) ThreadPool.QueueUserWorkItem(delegate { ReleaseNative(); });
+        }
+
+        internal static bool SelfTestLifetime(out string detail)
+        {
+            using (var entered = new ManualResetEvent(false))
+            using (var finish = new ManualResetEvent(false))
+            using (var released = new ManualResetEvent(false))
+            {
+                int releaseCount = 0;
+                var fixture = new Monitor(delegate
+                {
+                    entered.Set();
+                    finish.WaitOne(4000);
+                    return new SysSample { Cpu = 32 };
+                }, delegate
+                {
+                    Interlocked.Increment(ref releaseCount);
+                    released.Set();
+                });
+                try
+                {
+                    detail = "enter blocked fake sample";
+                    fixture.Start();
+                    if (!entered.WaitOne(3000)) return false;
+                    detail = "dispose does not free a live sample";
+                    var time = Stopwatch.StartNew();
+                    fixture.Dispose();
+                    fixture.Dispose();
+                    if (time.ElapsedMilliseconds >= 800 || released.WaitOne(0)) return false;
+                    finish.Set();
+                    detail = "one release, no sample published after stop";
+                    if (!released.WaitOne(3000) || releaseCount != 1 || fixture.Current.Cpu != -1) return false;
+                    detail = "blocked sample: Dispose nonblocking, exact one defer/release (fake)";
+                    return true;
+                }
+                finally
+                {
+                    finish.Set();
+                    fixture.Dispose();
+                    released.WaitOne(3000);
+                }
+            }
         }
 
         private static class WinEventNative
@@ -1692,6 +1722,8 @@ namespace FrameForge.Sys
             public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
             public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
             public const uint WM_QUIT = 0x0012;
+            public const uint QS_ALLINPUT = 0x04ff;
+            public const uint MWMO_INPUTAVAILABLE = 0x0004;
 
             public delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType,
                 IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
@@ -1712,6 +1744,7 @@ namespace FrameForge.Sys
                 public IntPtr lParam;
                 public uint time;
                 public POINT pt;
+                public uint lPrivate;
             }
 
             [DllImport("user32.dll")]
@@ -1723,7 +1756,11 @@ namespace FrameForge.Sys
             public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
 
             [DllImport("user32.dll")]
-            public static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+            public static extern bool PeekMessage(out MSG message, IntPtr hWnd, uint filterMin, uint filterMax, uint remove);
+
+            [DllImport("user32.dll")]
+            public static extern uint MsgWaitForMultipleObjectsEx(uint count, IntPtr[] handles,
+                uint timeout, uint wakeMask, uint flags);
 
             [DllImport("user32.dll")]
             public static extern bool TranslateMessage(ref MSG lpMsg);
@@ -1731,11 +1768,6 @@ namespace FrameForge.Sys
             [DllImport("user32.dll")]
             public static extern IntPtr DispatchMessage(ref MSG lpMsg);
 
-            [DllImport("user32.dll")]
-            public static extern bool PostThreadMessage(uint idThread, uint msg, IntPtr wParam, IntPtr lParam);
-
-            [DllImport("kernel32.dll")]
-            public static extern uint GetCurrentThreadId();
         }
     }
 }

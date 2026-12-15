@@ -46,23 +46,18 @@ namespace FrameForge.Sys
 
         // 独占全屏时 DWM 不参与合成,放大镜矩阵完全失效,只剩显卡的 gamma LUT 还能改画面。
         // LUT 只能做逐通道的亮度/对比度/色温,做不了跨通道饱和度,但至少不会"开了没反应"。
-        private static readonly GammaRecovery gamma = GammaRecovery.ForWindows();
-        private static bool gammaDirty;
-        // 最近一次写进 LUT 的矩阵:游戏切分辨率、驱动自我修复都会把 LUT 冲掉,
-        // 需要定期按这份矩阵补写回去(见 RefreshGamma)。
-        private static float[] gammaM;
-        // LUT 单独承担全部调色时(放大镜不可用),额外用 S 曲线近似饱和度。
-        // 0 = 不加,1 = 全量。独占全屏下放大镜多半也看不见,取半量兜底。
-        private static double gammaApprox;
-        // 每秒都会重试一次 gamma(见 MainForm.OnTick 的补装逻辑),
-        // 驱动不支持时不能每次都写日志,否则日志会被刷爆。
-        private static DateTime gammaLogAt = DateTime.MinValue;
+        private static readonly GammaWorker gamma = new GammaWorker(GammaRecovery.ForWindows(), Log.Warn);
+        private static bool captureSuppressed;
+        private static bool shuttingDown;
+        private static bool retryMagnifier;
+        private static bool Allowed { get { return !captureSuppressed && !shuttingDown; } }
 
         /// <summary>放大镜是否可用(远程桌面等场景不可用)。只探测,不长期占用。</summary>
         public static bool Supported
         {
             get
             {
+                if (!Allowed) return probed && available;
                 if (!probed)
                 {
                     probed = true;
@@ -79,7 +74,7 @@ namespace FrameForge.Sys
         /// <summary>真正要上滤镜时才初始化。force 用于用户手动切换(不受冷却限制)。</summary>
         public static void Init(bool force)
         {
-            if (active || !Supported) return;
+            if (!Allowed || active || !Supported) return;
             if (!force && (DateTime.UtcNow - offAt).TotalMilliseconds < CoolMs) return;
             try
             {
@@ -106,14 +101,31 @@ namespace FrameForge.Sys
             Log.Write("magnification suspend");
         }
 
+        public static void SetCaptureSuppressed(bool suppressed)
+        {
+            if (shuttingDown || captureSuppressed == suppressed) return;
+            captureSuppressed = suppressed;
+            if (suppressed)
+            {
+                Suspend();
+                NvApi.Restore();
+                RestoreGamma();
+            }
+        }
+
         public static void Shutdown()
         {
+            // Game override restoration and late UI callbacks must never re-install effects.
+            if (shuttingDown) return;
+            shuttingDown = true;
+            captureSuppressed = true;
             Suspend();
             RestoreGamma();
-            NvApi.Release();
-            gamma.ReleaseDisplays();
-            probed = false;
-            available = false;
+            try { NvApi.Release(); }
+            finally
+            {
+                if (!gamma.Close(1200)) Log.Warn("gamma: shutdown timed out; recovery journal retained");
+            }
         }
 
         /// <summary>
@@ -133,121 +145,89 @@ namespace FrameForge.Sys
         /// </summary>
         public static void ApplySettings(Settings st, bool isGame, int gamePid, bool force)
         {
-            if (st == null) return;
+            if (st == null || !Allowed) return;
             bool on = st.FilterMode == 2 || (st.FilterMode == 1 && isGame);
-            // FF-038：HDR/ACM 打开时 DWM 走线性 scRGB，gamma LUT 与 SDR 颜色矩阵都会被绕过。
             bool hdr = Display.HdrOrAcmActive();
-            if (hdr != lastHdr)
-            {
-                lastHdr = hdr;
-                if (hdr) Log.Warn("filter: advanced color on (" + Display.AdvancedColorDetail + "), tone changes may be bypassed");
-            }
+            if (hdr != HdrActive && hdr)
+                Log.Warn("filter: advanced color on (" + Display.AdvancedColorDetail + "), tone changes may be bypassed");
             HdrActive = hdr;
-            if (!on)
+            retryMagnifier = false;
+
+            float[] m = on ? Current(st) : null;
+            if (m == null || Same(m, Identity()))
             {
-                // 不需要滤镜时连放大镜一起卸掉,避免平时就占着系统的合成链。
                 Suspend();
                 RestoreGamma();
                 NvApi.Restore();
                 return;
             }
 
-            float[] m = Current(st);
-
             bool exclusive = isGame && gamePid > 0 && Monitor.IsExclusiveFullscreen(gamePid);
-            if (exclusive)
+            Init(force);
+            if (!exclusive && ApplyMatrix(m))
             {
-                // 原来这里直接 Suspend(),理由是"独占全屏放大镜看不见"。
-                // 但 QUNS 的判定并不等于 DWM 真的没合成(全屏优化、独立翻转误报都会踩中),
-                // 一旦误报,饱和度就整块丢了,用户看到的就是"开了没用"。
-                // 现在改成矩阵拆分:LUT 只负责每一行的行和(逐通道增益+平移),
-                // 放大镜只负责行归一化之后的跨通道部分,两个都生效时正好还原整张矩阵,
-                // 只有 LUT 生效时至少亮度/对比度/色温还在,也不会出现双重调色。
-                // 另外,饱和度这种跨通道效果 gamma LUT 根本表达不了,
-                // 所以只要 NVIDIA 驱动允许,就交给数字振动,独占全屏下也是真生效的。
-                Init(force);
-                double vib = VibranceFrac(m);
-                bool nv = vib > 0.001 && NvApi.Boost(vib);
-                if (nv)
-                {
-                    // 饱和度已由驱动负责,放大镜只推恒等矩阵,
-                    // 避免 DWM 仍在合成时同一份饱和度被算两次。
-                    if (active) Apply(Identity());
-                    ApplyGamma(m, 0.0);
-                }
-                else
-                {
-                    if (active) Apply(ChromaOf(m));
-                    ApplyGamma(m, active ? 0.5 : 1.0);
-                }
+                RestoreGamma();
+                NvApi.Restore();
                 return;
             }
 
-            // 放大镜恢复前不提前销毁 LUT 兜底的原始快照。
-            NvApi.Restore();
-            Init(force);
-            if (!active)
+            // A real magnifier failure is not treated as success. Keep fallback while
+            // it is cooling down, but retry on a bounded UI timer instead of every tick.
+            if (!exclusive)
             {
-                // 放大镜被系统关掉或被别的放大类工具占着时,颜色矩阵根本推不出去,
-                // 表现就是「界面上已经开了,画面一点没变」。退回显卡 LUT,
-                // 至少亮度/对比度/色温仍然起作用,饱和度用数字振动或 S 曲线补。
-                double vib = VibranceFrac(m);
-                bool nv = vib > 0.001 && NvApi.Boost(vib);
-                ApplyGamma(m, nv ? 0.0 : 1.0);
-                return;
+                retryMagnifier = Supported;
+                Suspend();
             }
-            // 确认放大镜已就绪后再撤销 LUT；否则重试期间会频繁还原、重新备份。
-            RestoreGamma();
-            Apply(m);
+
+            double vib = VibranceFrac(m);
+            bool nv = vib > 0.001 && NvApi.Boost(vib);
+            if (!nv) NvApi.Restore();
+
+            if (exclusive && active && !ApplyMatrix(nv ? Identity() : ChromaOf(m)))
+                Suspend();
+            ApplyGamma(m, nv ? 0.0 : MagActive ? 0.5 : 1.0);
         }
 
-        /// <summary>滤镜当前是否真的在起作用(放大镜生效中或已改写 gamma LUT)。</summary>
+        /// <summary>只把已确认的路径标成已生效，不把初始化成功等同于上屏。</summary>
         public static bool On
         {
-            get { return active || gammaDirty || NvApi.Applied; }
+            get { return Allowed && (MagActive || GammaActive || NvApi.Applied); }
         }
 
         /// <summary>FF-038：当前显示器是否处于 HDR/ACM 模式，界面据此提示。</summary>
         public static bool HdrActive { get; private set; }
-        private static bool lastHdr;
 
-        /// <summary>独占全屏下用显示器 gamma LUT 近似整套调色。</summary>
+
         private static void ApplyGamma(float[] m, double approximate)
         {
-            gammaM = (float[])m.Clone();
-            gammaApprox = approximate;
-            if (gamma.Apply(BuildRamp(m, approximate)))
-            {
-                if (!gammaDirty) Log.Write("filter gamma lut" + (approximate > 0.01 ? " approx" : ""));
-                gammaDirty = true;
-            }
-            else if ((DateTime.UtcNow - gammaLogAt).TotalSeconds > 30)
-            {
-                gammaLogAt = DateTime.UtcNow;
-                Log.Write("filter gamma: no backed-up display accepted the ramp");
-            }
+            if (Allowed) gamma.Set(BuildRamp(m, approximate));
         }
 
-        /// <summary>
-        /// 按上次的矩阵把 LUT 重新写一遍。游戏切分辨率、切换独占全屏、驱动重置
-        /// 都会把 LUT 顶回默认值,只写一次的话用户会看到滤镜"过一会儿自己没了"。
-        /// </summary>
         public static void RefreshGamma()
         {
-            // NVIDIA App / 驱动会在游戏启动、Alt+Tab 时按配置文件重放显示设置,
-            // 数字振动也要跟着补写,否则用户会看到饱和度"过一会儿自己没了"。
+            if (!Allowed) return;
             NvApi.Reapply();
-            if (gammaM != null && gamma.Apply(BuildRamp(gammaM, gammaApprox))) gammaDirty = true;
+            gamma.Poll();
         }
 
-        /// <summary>gamma LUT 是否已被改写(独占全屏或放大镜不可用时的兜底路径)。</summary>
-        public static bool GammaActive { get { return gammaDirty; } }
+        public static bool GammaActive { get { return Allowed && gamma.Verified; } }
+        public static bool GammaRequested { get { return Allowed && gamma.Requested; } }
+        public static bool GammaPartial { get { return Allowed && gamma.Partial; } }
+        public static bool MagActive { get { return Allowed && active && last != null; } }
+        public static bool NvActive { get { return Allowed && NvApi.Applied; } }
+        public static bool RetryMagnifier { get { return Allowed && retryMagnifier; } }
 
-        /// <summary>放大镜是否正在生效(窗口/无边框全屏的完整矩阵路径)。</summary>
-        public static bool MagActive { get { return active; } }
-
-        /// <summary>数字振动是否正被接管(独占全屏下的饱和度来源)。</summary>
-        public static bool NvActive { get { return NvApi.Applied; } }
+        internal static string StatusKey
+        {
+            get
+            {
+                if (captureSuppressed) return "flt.capture.paused";
+                if (GammaRequested)
+                    return gamma.LegacyBlocked ? "flt.gamma.legacy" :
+                        GammaPartial ? "flt.gamma.partial" : GammaActive ? "flt.gamma.active" : "flt.gamma.pending";
+                return null;
+            }
+        }
 
         /// <summary>
         /// 从矩阵对角线估算饱和度,换算成驱动数字振动需要抬升的量程比例(0-1)。
@@ -327,14 +307,7 @@ namespace FrameForge.Sys
             return Math.Min(0.18, (sat - 1.0) * 0.55);
         }
 
-        /// <summary>停止调色。恢复失败或已离线的原始曲线保留，待重连或下次启动重试。</summary>
-        private static void RestoreGamma()
-        {
-            gammaDirty = false;
-            gammaM = null;
-            gammaApprox = 0;
-            gamma.Restore();
-        }
+        private static void RestoreGamma() { gamma.Set(null); }
 
         /// <summary>
         /// 按颜色矩阵生成逐通道 LUT:输入灰度 v 同时送进 R/G/B,
@@ -368,19 +341,15 @@ namespace FrameForge.Sys
             return ramp;
         }
 
-        /// <summary>窗口随后会调用 RefreshGamma；重建句柄不等于重新拍摄原始快照。</summary>
         public static void ReacquireGammaDcs()
         {
-            gamma.ReleaseDisplays();
-            gammaDirty = false;
-            if (gammaM == null) gamma.Restore();
+            if (shuttingDown) return;
+            // Let only one worker process this generation, even while paused.
+            last = null;
+            gamma.Rescan();
         }
 
-        /// <summary>启动恢复与正常停止使用完全一致的逐屏写回、读回和日志清理规则。</summary>
-        public static void RecoverStale()
-        {
-            if (gammaM == null) gamma.Restore();
-        }
+        public static void RecoverStale() { gamma.Rescan(); }
 
         /// <summary>按设置算出的当前矩阵,供界面预览使用。</summary>
         public static float[] Current(Settings st)
@@ -390,12 +359,9 @@ namespace FrameForge.Sys
             // 两者叠在一起时,ICC 是「把 sRGB 映射到这块屏」的校正,
             // 前面的调色会把画面推到 sRGB 之外,再走 ICC 就会二次偏色,
             // 而且用户要的是「一个滤镜」,不是两层调色。
-            float[] baseM = null;
-            if (!string.IsNullOrEmpty(st.FilterIcc)) baseM = Icc.For(st.FilterIcc);
-            if (baseM == null)
-                baseM = BuildCore(st.FilterPreset,
-                    st.FilterContrast, st.FilterSaturation, st.FilterWarmth,
-                    st.FilterTint);
+            float[] baseM = string.IsNullOrEmpty(st.FilterIcc)
+                ? BuildCore(st.FilterPreset, st.FilterContrast, st.FilterSaturation, st.FilterWarmth, st.FilterTint)
+                : Icc.For(st.FilterIcc) ?? Identity(); // Missing ICC is not a different preset.
 
             // 暗部场景平衡 / 数字振动是独立增强层,叠在预设或 ICC 之上。
             // 以前这两项混在 Build 里,选了 ICC 就完全不生效;做成独立开关后
@@ -507,20 +473,20 @@ namespace FrameForge.Sys
             if (m[14] > MaxBlack) m[14] = (float)MaxBlack;
         }
 
-        /// <summary>把 5×5 矩阵推给系统;已是最新则什么都不做。</summary>
-        public static void Apply(float[] m)
+        /// <summary>Magnification belongs to the UI thread, never the gamma worker.</summary>
+        private static bool ApplyMatrix(float[] m)
         {
-            if (!active) return;
-            if (Same(last, m)) return;
+            if (!Allowed || !active) return false;
+            if (Same(last, m)) return true;
             try
             {
-                var effect = new Native.MAGCOLOREFFECT();
-                // 出口统一转置成行向量右乘布局,平移落到 m[20..22]。
-                effect.transform = Transpose(m);
-                if (Native.MagSetFullscreenColorEffect(ref effect)) last = (float[])m.Clone();
-                else Log.Write("MagSetFullscreenColorEffect failed " + System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+                var effect = new Native.MAGCOLOREFFECT { transform = Transpose(m) };
+                if (Native.MagSetFullscreenColorEffect(ref effect)) { last = (float[])m.Clone(); return true; }
+                Log.Warn("MagSetFullscreenColorEffect failed " + System.Runtime.InteropServices.Marshal.GetLastWin32Error());
             }
-            catch (Exception ex) { Log.Write("filter apply: " + ex.Message); }
+            catch (Exception ex) { Log.Warn("filter apply: " + ex.Message); }
+            last = null;
+            return false;
         }
 
         public static float[] Identity()

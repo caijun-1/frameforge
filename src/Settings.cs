@@ -190,37 +190,122 @@ namespace FrameForge
 
         // 常规
         public bool Autostart = false;
+        private const string DefaultBoostHotkey = "Ctrl+Alt+B", DefaultOverlayHotkey = "Ctrl+Alt+O", DefaultFilterHotkey = "Ctrl+Alt+F";
+        private string boostHotkey = DefaultBoostHotkey, overlayHotkey = DefaultOverlayHotkey, filterHotkey = DefaultFilterHotkey;
+
+        internal string Hotkey(int action)
+        { return action == 1 ? boostHotkey : action == 2 ? overlayHotkey : filterHotkey; }
+
+        internal void SetHotkey(int action, string value)
+        {
+            if (action == 1) boostHotkey = HotkeyGesture.Normalize(value, DefaultBoostHotkey);
+            else if (action == 2) overlayHotkey = HotkeyGesture.Normalize(value, DefaultOverlayHotkey);
+            else if (action == 3) filterHotkey = HotkeyGesture.Normalize(value, DefaultFilterHotkey);
+        }
         public bool CheckUpdates = false;      // 启动时检查 GitHub 新版本(默认关,避免后台联网)
         public bool CloseToTray = true;
         public bool AskedElevation = false;
 
-        public static Settings Load()
+        private static readonly Encoding SettingsUtf8 = new UTF8Encoding(false, true);
+        private const int MaxSettingsBytes = 8 * 1024 * 1024;
+        private byte[] diskSettings;
+        private string settingsPath;
+        private bool writeBlocked;
+
+        public string PersistenceError { get; private set; }
+        internal event Action PersistenceWarning;
+
+        public static Settings Load() { return LoadFrom(FilePath, Log.Warn); }
+
+        private static Settings LoadFrom(string path, Action<string> warn)
         {
-            var s = new Settings();
-            bool hasOverlayTheme = false;
             try
             {
-                if (!File.Exists(FilePath)) return s;
-                foreach (string raw in File.ReadAllLines(FilePath, Encoding.UTF8))
+                var s = new Settings { settingsPath = path, diskSettings = ReadSettingsBytes(path) };
+                if (s.diskSettings == null) return s; // 新安装可以稍后创建文件。
+                string document = DecodeSettings(s.diskSettings);
+                if (document.IndexOf('\0') >= 0) throw new InvalidDataException("settings contain zero bytes");
+                bool hasOverlayTheme = false;
+                using (var reader = new StringReader(document))
                 {
-                    string line = raw.Trim();
-                    if (line.Length == 0 || line.StartsWith(";") || line.StartsWith("#")) continue;
-                    int eq = line.IndexOf('=');
-                    if (eq <= 0) continue;
-                    string k = line.Substring(0, eq).Trim();
-                    string v = line.Substring(eq + 1).Trim();
-                    if (string.Equals(k, "overlayTheme", StringComparison.OrdinalIgnoreCase))
-                        hasOverlayTheme = true;
-                    s.Apply(k, v);
+                    string raw;
+                    while ((raw = reader.ReadLine()) != null)
+                    {
+                        string line = raw.Trim();
+                        if (line.Length == 0 || line.StartsWith(";") || line.StartsWith("#")) continue;
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0)
+                        {
+                            if (line.StartsWith("[") && line.EndsWith("]")) continue;
+                            throw new InvalidDataException("invalid settings line");
+                        }
+                        string k = line.Substring(0, eq).Trim();
+                        string v = line.Substring(eq + 1).Trim();
+                        if (string.Equals(k, "overlayTheme", StringComparison.OrdinalIgnoreCase))
+                            hasOverlayTheme = true;
+                        s.Apply(k, v);
+                    }
+                }
+                // 旧版配置只有 rtssColor（无 overlayTheme）：将粉/绿/青无损迁移到新主题键。
+                if (!hasOverlayTheme && (s.RtssColor == "pink" || s.RtssColor == "green" || s.RtssColor == "cyan"))
+                    s.OverlayTheme = s.RtssColor;
+                s.Sanitize();
+                s.EnsureIccEntry();
+                return s;
+            }
+            catch (Exception ex)
+            {
+                // 一次读失败不等于新安装。即使锁已释放，也不允许这份临时默认值覆盖用户设置。
+                warn("settings load, read-only: " + ex.Message);
+                return new Settings { settingsPath = path, writeBlocked = true, PersistenceError = ex.Message };
+            }
+        }
+
+        private static byte[] ReadSettingsBytes(string path)
+        {
+            try
+            {
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (stream.Length > MaxSettingsBytes) throw new InvalidDataException("settings file too large");
+                    var data = new byte[(int)stream.Length];
+                    int offset = 0;
+                    while (offset < data.Length)
+                    {
+                        int n = stream.Read(data, offset, data.Length - offset);
+                        if (n == 0) throw new EndOfStreamException("settings file changed during read");
+                        offset += n;
+                    }
+                    if (stream.ReadByte() != -1) throw new IOException("settings file changed during read");
+                    return data;
                 }
             }
-            catch (Exception ex) { Log.Write("settings load: " + ex.Message); }
-            // 旧版配置只有 rtssColor（无 overlayTheme）：将粉/绿/青无损迁移到新主题键。
-            if (!hasOverlayTheme && (s.RtssColor == "pink" || s.RtssColor == "green" || s.RtssColor == "cyan"))
-                s.OverlayTheme = s.RtssColor;
-            s.Sanitize();
-            s.EnsureIccEntry();
-            return s;
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+        }
+
+        private static string DecodeSettings(byte[] bytes)
+        {
+            int skip = 0;
+            Encoding encoding = SettingsUtf8;
+            if (bytes.Length >= 4 && bytes[0] == 255 && bytes[1] == 254 && bytes[2] == 0 && bytes[3] == 0)
+            { encoding = new UTF32Encoding(false, false, true); skip = 4; }
+            else if (bytes.Length >= 4 && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 254 && bytes[3] == 255)
+            { encoding = new UTF32Encoding(true, false, true); skip = 4; }
+            else if (bytes.Length >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191) skip = 3;
+            else if (bytes.Length >= 2 && bytes[0] == 255 && bytes[1] == 254)
+            { encoding = new UnicodeEncoding(false, false, true); skip = 2; }
+            else if (bytes.Length >= 2 && bytes[0] == 254 && bytes[1] == 255)
+            { encoding = new UnicodeEncoding(true, false, true); skip = 2; }
+            return encoding.GetString(bytes, skip, bytes.Length - skip);
+        }
+
+        private static bool SameBytes(byte[] a, byte[] b)
+        {
+            if (a == null || b == null) return a == b;
+            if (a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+            return true;
         }
 
         /// <summary>
@@ -404,17 +489,29 @@ namespace FrameForge
                 case "memthreshold": MemThreshold = Int(v, 88); break;
                 case "memintervalmin": MemIntervalMin = Int(v, 15); break;
                 case "autostart": Autostart = Bool(v, false); break;
+                case "boosthotkey": SetHotkey(1, v); break;
+                case "overlayhotkey": SetHotkey(2, v); break;
+                case "filterhotkey": SetHotkey(3, v); break;
                 case "checkupdates": CheckUpdates = Bool(v, false); break;
                 case "closetotray": CloseToTray = Bool(v, true); break;
                 case "askedelevation": AskedElevation = Bool(v, false); break;
             }
         }
 
-        public void Save()
+        public void Save() { SaveSettings(Log.Warn); }
+
+        private readonly object saveGate = new object();
+
+        private void SaveSettings(Action<string> warn)
         {
+            lock (saveGate) SaveSettingsLocked(warn);
+        }
+
+        private void SaveSettingsLocked(Action<string> warn)
+        {
+            if (writeBlocked) return;
             try
             {
-                if (!Directory.Exists(Dir)) Directory.CreateDirectory(Dir);
                 var sb = new StringBuilder();
                 sb.AppendLine("; FrameForge settings. Delete this file to reset.");
                 sb.AppendLine("language=" + Language);
@@ -514,13 +611,90 @@ namespace FrameForge
                 sb.AppendLine("memThreshold=" + MemThreshold.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("memIntervalMin=" + MemIntervalMin.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("autostart=" + B(Autostart));
+                sb.AppendLine("boostHotkey=" + boostHotkey);
+                sb.AppendLine("overlayHotkey=" + overlayHotkey);
+                sb.AppendLine("filterHotkey=" + filterHotkey);
                 sb.AppendLine("checkUpdates=" + B(CheckUpdates));
                 sb.AppendLine("closeToTray=" + B(CloseToTray));
                 sb.AppendLine("askedElevation=" + B(AskedElevation));
-                SafeFile.WriteAllText(FilePath, sb.ToString(), new UTF8Encoding(false));
+                string path = settingsPath ?? FilePath;
+                byte[] next = SettingsUtf8.GetBytes(sb.ToString());
+                if (next.Length > MaxSettingsBytes) throw new InvalidDataException("settings file too large");
+                if (SameBytes(diskSettings, next))
+                {
+                    // Normal exit is a no-op if nothing changed; keep the distinct last-good backup.
+                    if (!SameBytes(diskSettings, ReadSettingsBytes(path)))
+                        throw new IOException("settings file changed since load; restart before saving");
+                    return;
+                }
+                SafeFile.WriteAtomic(path, next, diskSettings != null, path + ".bak", delegate
+                {
+                    // 在同目录暂存完成后再次检查，避免加载后手工编辑的文件被覆盖。
+                    if (!SameBytes(diskSettings, ReadSettingsBytes(path)))
+                        throw new IOException("settings file changed since load; restart before saving");
+                });
+                diskSettings = next;
+                PersistenceError = null;
                 CoreConfig.Invalidate();
             }
-            catch (Exception ex) { Log.Write("settings save: " + ex.Message); }
+            catch (Exception ex)
+            {
+                writeBlocked = true;
+                PersistenceError = ex.Message;
+                warn("settings save, read-only: " + ex.Message);
+                Action notify = PersistenceWarning;
+                if (notify != null) notify();
+            }
+        }
+
+        internal static bool SelfTestPersistence(out string note)
+        {
+            var dir = Path.Combine(Path.GetTempPath(), "frameforge-settings-" + Guid.NewGuid().ToString("N"));
+            var path = Path.Combine(dir, "settings.ini");
+            Action<string> quiet = delegate { };
+            try
+            {
+                Settings fresh = LoadFrom(path, quiet);
+                fresh.Language = "en";
+                fresh.SaveSettings(quiet);
+                if (!File.Exists(path) || LoadFrom(path, quiet).Language != "en") throw new Exception("first save");
+                byte[] original = File.ReadAllBytes(path);
+                Settings locked;
+                using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+                    locked = LoadFrom(path, quiet);
+                locked.Language = "zh";
+                locked.SaveSettings(quiet);
+                if (locked.PersistenceError == null || !SameBytes(original, File.ReadAllBytes(path)))
+                    throw new Exception("process-exit save after transient read failure");
+                var normal = LoadFrom(path, quiet);
+                normal.Language = "zh";
+                normal.SaveSettings(quiet);
+                if (LoadFrom(path, quiet).Language != "zh" || !SameBytes(original, File.ReadAllBytes(path + ".bak")))
+                    throw new Exception("atomic update/previous settings backup");
+                normal.SaveSettings(quiet);
+                if (!SameBytes(original, File.ReadAllBytes(path + ".bak"))) throw new Exception("no-op save replaced backup");
+                var stale = LoadFrom(path, quiet);
+                File.WriteAllText(path, "language=en\n; edited outside FrameForge\n", SettingsUtf8);
+                byte[] edited = File.ReadAllBytes(path);
+                stale.SaveSettings(quiet);
+                if (stale.PersistenceError == null || !SameBytes(edited, File.ReadAllBytes(path)))
+                    throw new Exception("external edit overwritten");
+                byte[] malformed = new byte[] { 0xef, 0xbb, 0xbf, 0xc3, 0x28 };
+                File.WriteAllBytes(path, malformed);
+                var unreadable = LoadFrom(path, quiet);
+                unreadable.SaveSettings(quiet);
+                if (unreadable.PersistenceError == null || !SameBytes(malformed, File.ReadAllBytes(path)))
+                    throw new Exception("invalid UTF-8 overwritten");
+                note = "missing, read-lock/release, backup, external edit and invalid UTF-8";
+                return true;
+            }
+            catch (Exception ex) { note = ex.Message; return false; }
+            finally
+            {
+                foreach (string f in new[] { path, path + ".bak" })
+                    try { File.Delete(f); } catch { }
+                try { Directory.Delete(dir); } catch { }
+            }
         }
 
         public BoostPlan Plan()
@@ -538,6 +712,22 @@ namespace FrameForge
             p.PriorityLevel = BoostPriorityLevel;
             p.IdealCpu = BoostIdealCpu;
             return p;
+        }
+
+        // Read-only view used for a game's temporary profile. Never persist this view.
+        internal Settings RuntimeFilter(int preset, int intensity)
+        {
+            if (preset < 0) return this;
+            var view = (Settings)MemberwiseClone();
+            view.writeBlocked = true;
+            if (preset == 0) view.FilterMode = 0;
+            else
+            {
+                view.FilterPreset = preset;
+                if (intensity >= 0) view.FilterIntensity = intensity;
+                if (view.FilterMode == 0) view.FilterMode = 1;
+            }
+            return view;
         }
 
         public static string ModeKey(string v)

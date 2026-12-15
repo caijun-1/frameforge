@@ -237,6 +237,8 @@ namespace FrameForge.Sys
         private static int index = -1;
         private static int lo, hi, cur;
         private static string name = "";
+        private static long route;
+        private static string targetInterface = "";
 
         /// <summary>当前显示器名称,给界面做提示用。</summary>
         public static string MonitorName
@@ -290,64 +292,76 @@ namespace FrameForge.Sys
         }
 
         /// <summary>写硬件亮度;失败返回 false,由界面提示不支持。</summary>
-        public static bool TrySet(int value)
+        public static bool TrySet(int value, long expectedRoute)
         {
-            Ensure();
-            if (!ready) return false;
-
+            if (!CanWrite(expectedRoute)) return false;
             if (value < lo) value = lo;
             if (value > hi) value = hi;
-
-            if (wmiReady) return WmiSet(value);
+            if (wmiReady) return WmiSet(value, expectedRoute);
 
             try
             {
                 if (!SetMonitorBrightness(monitors[index].Handle, (uint)value))
                 {
-                    Log.Write("ddc set brightness failed: " + Marshal.GetLastWin32Error());
+                    Log.Warn("ddc set brightness failed: " + Marshal.GetLastWin32Error());
                     return false;
                 }
             }
             catch (Exception ex)
             {
-                Log.Write("ddc set brightness: " + ex.Message);
+                Log.Warn("ddc set brightness: " + ex.Message);
                 return false;
             }
             cur = value;
             return true;
         }
 
-        /// <summary>退出时释放物理显示器句柄。</summary>
+        internal static long BrightnessRoute { get { return route; } }
+
+        internal static bool RouteChanged(long expectedRoute)
+        {
+            return !RouteMatches(expectedRoute, route, CurrentMonitor(), target);
+        }
+
+        private static bool RouteMatches(long expected, long current, IntPtr monitor, IntPtr previous)
+        {
+            return expected == current && monitor != IntPtr.Zero && monitor == previous;
+        }
+
+        private static bool CanWrite(long expectedRoute)
+        {
+            return ready && !RouteChanged(expectedRoute) && targetInterface.Length != 0
+                && string.Equals(targetInterface, TargetInterface(target), StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static void InvalidateBrightness()
+        {
+            unchecked { route++; }
+            probed = false;
+        }
+
         public static void Shutdown()
         {
+            InvalidateBrightness();
             Release();
-            probed = false;
             window = IntPtr.Zero;
+        }
+
+        private static IntPtr CurrentMonitor()
+        {
+            try { return window == IntPtr.Zero ? IntPtr.Zero : MonitorFromWindow(window, 0); }
+            catch { return IntPtr.Zero; }
         }
 
         private static void Ensure()
         {
-            IntPtr hmon = IntPtr.Zero;
-            try
-            {
-                if (window != IntPtr.Zero) hmon = MonitorFromWindow(window, MonitorDefaultToNearest);
-                if (hmon == IntPtr.Zero)
-                {
-                    var pt = new Point();
-                    pt.X = 0;
-                    pt.Y = 0;
-                    hmon = MonitorFromPoint(pt, MonitorDefaultToNearest);
-                }
-            }
-            catch (Exception ex)
-            {
-                Log.Write("ddc monitor: " + ex.Message);
-            }
-
+            IntPtr hmon = CurrentMonitor();
             if (probed && hmon == target) return;
             Release();
             target = hmon;
+            unchecked { route++; }
             probed = true;
+            targetInterface = TargetInterface(target);
             Probe();
         }
 
@@ -360,10 +374,10 @@ namespace FrameForge.Sys
             name = "";
             try
             {
-                if (target == IntPtr.Zero) return;
+                if (target == IntPtr.Zero || targetInterface.Length == 0) return;
 
                 uint count;
-                if (GetNumberOfPhysicalMonitorsFromHMONITOR(target, out count) && count > 0)
+                if (GetNumberOfPhysicalMonitorsFromHMONITOR(target, out count) && count == 1)
                 {
                     var list = new PhysicalMonitor[count];
                     if (GetPhysicalMonitorsFromHMONITOR(target, count, list))
@@ -400,98 +414,102 @@ namespace FrameForge.Sys
             }
         }
 
-        /// <summary>当前 HMONITOR 对应显示器的 PnP 设备 ID,用来把 WMI 条目和屏幕对上。</summary>
-        private static string TargetDeviceId()
+        // EDD_GET_DEVICE_INTERFACE_NAME maps the current GDI source to the PnP monitor
+        // instance. Never guess from a model name or enumerate-and-pick-first.
+        private static string TargetInterface(IntPtr monitor)
         {
+            if (monitor == IntPtr.Zero) return "";
             try
             {
                 var mi = new MonitorInfoEx();
                 mi.Size = Marshal.SizeOf(typeof(MonitorInfoEx));
-                if (!GetMonitorInfo(target, ref mi)) return "";
-
-                var dd = new DisplayDevice();
-                dd.Size = Marshal.SizeOf(typeof(DisplayDevice));
-                if (!EnumDisplayDevices(mi.Device, 0, ref dd, 0)) return "";
-                return dd.DeviceID == null ? "" : dd.DeviceID;
+                if (!GetMonitorInfo(monitor, ref mi)) return "";
+                string id = "";
+                for (uint i = 0; i < 64; i++)
+                {
+                    var dd = new DisplayDevice();
+                    dd.Size = Marshal.SizeOf(typeof(DisplayDevice));
+                    if (!EnumDisplayDevices(mi.Device, i, ref dd, 1)) return id;
+                    if ((dd.StateFlags & 1) == 0) continue;
+                    if (id.Length > 0) return ""; // cloned / ambiguous targets
+                    id = InterfaceInstance(dd.DeviceID);
+                    if (id.Length == 0) return "";
+                }
             }
-            catch (Exception ex)
-            {
-                Log.Write("ddc device id: " + ex.Message);
-                return "";
-            }
+            catch (Exception ex) { Log.Write("ddc device id: " + ex.Message); }
+            return "";
         }
 
-        /// <summary>
-        /// WMI 的 InstanceName 是 DISPLAY\CSO161B\5&...,
-        /// EnumDisplayDevices 的 DeviceID 是 MONITOR\CSO161B\{...}\0004,
-        /// 前缀和实例后缀都不同,第二段的面板型号相同才是同一块屏。
-        /// </summary>
-        private static bool SamePanel(string wmiInstance, string deviceId)
+        private static string InterfaceInstance(string name)
         {
-            string a = PanelKey(wmiInstance);
-            string b = PanelKey(deviceId);
-            return a.Length > 0 && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+            const string prefix = @"\\?\";
+            if (string.IsNullOrEmpty(name) || !name.StartsWith(prefix, StringComparison.Ordinal)) return "";
+            string[] fields = name.Substring(prefix.Length).Split('#');
+            Guid interfaceId;
+            if (fields.Length != 4 || !string.Equals(fields[0], "DISPLAY", StringComparison.OrdinalIgnoreCase)
+                || fields[1].Length == 0 || fields[2].Length == 0
+                || !Guid.TryParse(fields[3], out interfaceId)) return "";
+            return fields[0] + "\\" + fields[1] + "\\" + fields[2];
         }
 
-        private static string PanelKey(string id)
+        private static bool SameInstance(string wmi, string pnp)
         {
-            if (id == null || id.Length == 0) return "";
-            string[] parts = id.Split('\\');
-            return parts.Length < 2 ? "" : parts[1];
+            if (string.IsNullOrEmpty(wmi) || string.IsNullOrEmpty(pnp)) return false;
+            if (string.Equals(wmi, pnp, StringComparison.OrdinalIgnoreCase)) return true;
+            int tail = wmi.LastIndexOf('_');
+            if (tail != pnp.Length || tail + 1 == wmi.Length
+                || !wmi.StartsWith(pnp, StringComparison.OrdinalIgnoreCase)) return false;
+            for (int i = tail + 1; i < wmi.Length; i++) if (wmi[i] < '0' || wmi[i] > '9') return false;
+            return true;
         }
 
         private static bool ProbeWmi()
         {
-            string device = TargetDeviceId();
-            bool know = device.Length > 0;
-            int fallbackCur = -1;
-            string fallbackInst = "";
+            if (targetInterface.Length == 0) return false;
+            string match = "";
+            int level = -1;
             try
             {
                 using (var s = new ManagementObjectSearcher(@"root\wmi",
-                    "SELECT InstanceName, CurrentBrightness FROM WmiMonitorBrightness"))
-                // FF-038：WMI 查询结果集合是 IDisposable，不释放会在每次轮询后留下
-                // 一个 COM 集合，长时间运行后 WMI 服务内存持续上涨。
+                    "SELECT Active, InstanceName, CurrentBrightness FROM WmiMonitorBrightness"))
                 using (ManagementObjectCollection col = s.Get())
                 {
                     foreach (ManagementBaseObject o in col)
                     {
                         string inst = Convert.ToString(o["InstanceName"]);
-                        object v = o["CurrentBrightness"];
-                        if (v == null) continue;
-                        int level = Convert.ToInt32(v);
-
-                        if (know && !SamePanel(inst, device))
-                        {
-                            if (fallbackCur < 0) { fallbackCur = level; fallbackInst = inst == null ? "" : inst; }
-                            continue;
-                        }
-
-                        cur = level;
-                        lo = 0;
-                        hi = 100;
-                        wmiInstance = inst == null ? "" : inst;
-                        name = "Internal display";
-                        return true;
+                        if (!object.Equals(true, o["Active"]) || !SameInstance(inst, targetInterface)
+                            || o["CurrentBrightness"] == null) continue;
+                        if (match.Length != 0) return false; // multiple active methods for this panel
+                        level = Convert.ToInt32(o["CurrentBrightness"]);
+                        match = inst;
                     }
                 }
+            }
+            catch (Exception ex) { Log.Write("wmi brightness probe: " + ex.Message); return false; }
+            if (match.Length == 0 || level < 0 || level > 100) return false;
+            cur = level;
+            lo = 0;
+            hi = 100;
+            wmiInstance = match;
+            name = "Internal display";
+            return true;
+        }
 
-                // 拿不到 PnP ID 时退一步:只有一个内置屏也认。
-                if (!know && fallbackCur >= 0)
-                {
-                    cur = fallbackCur;
-                    lo = 0;
-                    hi = 100;
-                    wmiInstance = fallbackInst;
-                    name = "Internal display";
-                    return true;
-                }
-            }
-            catch (Exception ex)
-            {
-                Log.Write("wmi brightness probe: " + ex.Message);
-            }
-            return false;
+        internal static bool SelfTestRouting(out string detail)
+        {
+            string panel = InterfaceInstance(@"\\?\DISPLAY#MODEL-A#SERIAL1#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}");
+            bool ok = SameInstance(@"display\model-a\serial1_0", panel)
+                && SameInstance(@"DISPLAY\MODEL-A\SERIAL1_12", panel)
+                && !SameInstance(@"DISPLAY\MODEL-A\SERIAL2_0", panel)
+                && !SameInstance(@"DISPLAY\MODEL-A\SERIAL1_x", panel)
+                && !SameInstance(@"DISPLAY\MODEL-A\SERIAL1_0", "")
+                && InterfaceInstance(@"\\.\DISPLAY1").Length == 0
+                && RouteMatches(1, 1, new IntPtr(5), new IntPtr(5))
+                && !RouteMatches(1, 1, new IntPtr(6), new IntPtr(5))
+                && !RouteMatches(1, 2, new IntPtr(5), new IntPtr(5))
+                && !RouteMatches(0, 0, IntPtr.Zero, IntPtr.Zero);
+            detail = ok ? "10 exact target/epoch checks; no hardware calls" : "physical target matching or stale route accepted";
+            return ok;
         }
 
         private static int WmiGet()
@@ -499,7 +517,7 @@ namespace FrameForge.Sys
             try
             {
                 using (var s = new ManagementObjectSearcher(@"root\wmi",
-                    "SELECT InstanceName, CurrentBrightness FROM WmiMonitorBrightness"))
+                    "SELECT Active, InstanceName, CurrentBrightness FROM WmiMonitorBrightness"))
                 // FF-038：WMI 查询结果集合是 IDisposable，不释放会在每次轮询后留下
                 // 一个 COM 集合，长时间运行后 WMI 服务内存持续上涨。
                 using (ManagementObjectCollection col = s.Get())
@@ -507,7 +525,7 @@ namespace FrameForge.Sys
                     foreach (ManagementBaseObject o in col)
                     {
                         string inst = Convert.ToString(o["InstanceName"]);
-                        if (wmiInstance.Length > 0 && !string.Equals(inst, wmiInstance, StringComparison.OrdinalIgnoreCase))
+                        if (!object.Equals(true, o["Active"]) || !string.Equals(inst, wmiInstance, StringComparison.OrdinalIgnoreCase))
                             continue;
                         object v = o["CurrentBrightness"];
                         if (v != null) return Convert.ToInt32(v);
@@ -521,34 +539,31 @@ namespace FrameForge.Sys
             return -1;
         }
 
-        private static bool WmiSet(int value)
+        private static bool WmiSet(int value, long expectedRoute)
         {
             try
             {
                 using (var s = new ManagementObjectSearcher(@"root\wmi",
-                    "SELECT InstanceName FROM WmiMonitorBrightnessMethods"))
+                    "SELECT Active, InstanceName FROM WmiMonitorBrightnessMethods"))
                 using (ManagementObjectCollection col = s.Get())
                 {
                     foreach (ManagementBaseObject o in col)
                     {
-                        string inst = Convert.ToString(o["InstanceName"]);
-                        if (wmiInstance.Length > 0 && !string.Equals(inst, wmiInstance, StringComparison.OrdinalIgnoreCase))
-                            continue;
-
                         using (var mo = (ManagementObject)o)
                         {
-                            object[] args = new object[] { (uint)0, (byte)value };
-                            mo.InvokeMethod("WmiSetBrightness", args);
+                            string inst = Convert.ToString(mo["InstanceName"]);
+                            if (!object.Equals(true, mo["Active"])
+                                || !string.Equals(inst, wmiInstance, StringComparison.OrdinalIgnoreCase)) continue;
+                            if (!CanWrite(expectedRoute)) return false;
+                            object result = mo.InvokeMethod("WmiSetBrightness", new object[] { (uint)0, (byte)value });
+                            if (result == null || Convert.ToUInt32(result) != 0) return false;
+                            cur = value;
+                            return true;
                         }
-                        cur = value;
-                        return true;
                     }
                 }
             }
-            catch (Exception ex)
-            {
-                Log.Write("wmi brightness set: " + ex.Message);
-            }
+            catch (Exception ex) { Log.Write("wmi brightness set: " + ex.Message); }
             return false;
         }
 
@@ -556,6 +571,8 @@ namespace FrameForge.Sys
         {
             wmiReady = false;
             wmiInstance = "";
+            ready = false;
+            index = -1;
             if (monitors.Length == 0) return;
             try { DestroyPhysicalMonitors((uint)monitors.Length, monitors); }
             catch (Exception ex) { Log.Write("ddc release: " + ex.Message); }

@@ -32,6 +32,7 @@ namespace FrameForge.Sys
     {
         public OptimizeLevel Level;
         public bool Smart;
+        public bool Deferred;
         public ulong Before;
         public ulong After;
         public long Released;
@@ -212,7 +213,7 @@ namespace FrameForge.Sys
 
         // ---------------- 系统级动作 ----------------
 
-        public static bool ClearFileCache()
+        private static bool ClearFileCache()
         {
             try
             {
@@ -243,7 +244,13 @@ namespace FrameForge.Sys
         }
 
         /// <summary>仅清理待命列表(MemoryPurgeStandbyList=4),绝不刷新已修改列表。</summary>
-        public static bool PurgeStandbyOnly()
+        public static bool PurgeStandbyOnly(Func<bool> stillAllowed)
+        {
+            bool result;
+            return MemoryTrimGate.Shared.TryRun(stillAllowed, PurgeStandbyCore, out result) && result;
+        }
+
+        private static bool PurgeStandbyCore()
         {
             try
             {
@@ -374,6 +381,14 @@ namespace FrameForge.Sys
         /// </summary>
         public static OptimizeResult Optimize(OptimizeLevel level, int gamePid, Action<string> progress, bool systemWide)
         {
+            OptimizeResult result;
+            if (MemoryTrimGate.Shared.TryRun(null, delegate { return OptimizeCore(level, gamePid, progress, systemWide); }, out result))
+                return result;
+            return new OptimizeResult { Level = level, Deferred = true };
+        }
+
+        private static OptimizeResult OptimizeCore(OptimizeLevel level, int gamePid, Action<string> progress, bool systemWide)
+        {
             var result = new OptimizeResult();
             result.Level = level;
             var before = Sample();
@@ -430,7 +445,15 @@ namespace FrameForge.Sys
         /// 自动维护:清文件缓存与待命列表。游戏运行中不要调用——
         /// 缓存被清空后游戏要重新读盘,帧率会出现明显的一次性下跌。
         /// </summary>
-        public static OptimizeResult SmartClean(Action<string> progress)
+        public static OptimizeResult SmartClean(Action<string> progress, Func<bool> stillAllowed)
+        {
+            OptimizeResult result;
+            if (MemoryTrimGate.Shared.TryRun(stillAllowed, delegate { return SmartCleanCore(progress, stillAllowed); }, out result))
+                return result;
+            return new OptimizeResult { Level = OptimizeLevel.Light, Smart = true, Deferred = true };
+        }
+
+        private static OptimizeResult SmartCleanCore(Action<string> progress, Func<bool> stillAllowed)
         {
             var result = new OptimizeResult();
             result.Level = OptimizeLevel.Light;
@@ -443,17 +466,19 @@ namespace FrameForge.Sys
             EnablePrivilege("SeProfileSingleProcessPrivilege");
 
             if (progress != null) progress("cache");
+            if (stillAllowed != null && !stillAllowed()) { result.Deferred = true; return result; }
             result.CacheCleared = ClearFileCache();
             if (!result.CacheCleared && !admin) result.AdminRequired = true;
 
-            if (before.StandbyBytes * 100.0 / Math.Max(1UL, before.TotalPhys) >= 3.0)
+            if ((stillAllowed == null || stillAllowed())
+                && before.StandbyBytes * 100.0 / Math.Max(1UL, before.TotalPhys) >= 3.0)
             {
                 if (progress != null) progress("standby");
                 result.StandbyPurged = SetMemoryList(Native.MemoryPurgeStandbyList);
                 if (!admin && !result.StandbyPurged) result.AdminRequired = true;
             }
 
-            FillResult(result, before, Settle());
+            FillResult(result, before, stillAllowed != null && !stillAllowed() ? Sample() : Settle());
             return result;
         }
 

@@ -82,7 +82,7 @@ namespace FrameForge.Sys
     }
 
     /// <summary>
-    /// UI 线程独占。先把原始 LUT 落盘，再允许设备写入；换 DC 并不结束事务。
+    /// GammaWorker 单线程序列化。先持久保存原始 LUT，再允许设备写入。
     /// 开关滤镜与恢复是否完成分开管理：待恢复的离线设备不应重启已关闭的滤镜。
     /// </summary>
     internal sealed partial class GammaRecovery
@@ -144,89 +144,152 @@ namespace FrameForge.Sys
 
         private sealed class Snapshot
         {
-            internal ushort[] Original, Effect, Previous, Observed;
-            internal bool AppliedHere; // 仅当前进程可信；不会跨越崩溃。
-
-            internal bool Recognizes(ushort[] current)
+            internal ushort[] Original, Effect, Previous;
+            // Previous is an exact device readback: the last pre-write state, or the
+            // attested quantized target after success. Kept in the v1.7.3 disk format.
+            internal bool MatchesTarget(ushort[] current)
             {
-                // 记录写入前的实际读数，覆盖“新目标已落盘，尚未完成写入”这个崩溃窗口。
-                if (Restored(current, Original) || Restored(current, Effect) || Restored(current, Previous)
-                    || Equal(current, Observed)) return true;
-                // 分辨率切换时驱动可能清成线性表；只允许当前会话继续接管该已知重置。
-                if (!AppliedHere || current == null || current.Length != Words) return false;
-                for (int i = 0; i < Words; i++)
-                {
-                    int value = i % 256;
-                    if (current[i] != value * 257 && current[i] != value * 256) return false;
-                }
-                return true;
+                return Equal(current, Effect)
+                    || (Equal(current, Previous) && Verified(current, Effect));
+            }
+            internal bool Owns(ushort[] current)
+            {
+                return Equal(current, Original) || Equal(current, Effect) || Equal(current, Previous);
             }
         }
 
-        private bool LegacyConflict(GammaOutput output, ushort[] current)
+        private bool UnresolvedLegacy(List<GammaOutput> devices, Dictionary<string, ushort[]> readings)
         {
             foreach (Journal journal in legacy)
             {
-                Snapshot saved;
-                if (!journal.Load() || !journal.Records.TryGetValue(output.Name, out saved)) continue;
-                // 旧版崩溃时留下的效果不能当成新原值。每次初次接管前重读，校准恢复后可重试。
-                if (!Restored(current, saved.Original))
+                if (!journal.Load()) return true; // unreadable legacy may refer to another GDI name
+                if (journal.Records.Count == 0) continue;
+                // Don't delete alias-only legacy bytes or trust a single matching GDI name.
+                // If every attached output is present and already reads its original, it
+                // can be used safely for this pass, but keep the legacy marker for migration.
+                if (journal.Records.Count != devices.Count) return true;
+                foreach (GammaOutput output in devices)
                 {
-                    Warn("gamma: unresolved legacy snapshot; back up filter_gamma.dat and check Windows color calibration");
-                    return true;
+                    Snapshot saved;
+                    ushort[] current;
+                    if (!journal.Records.TryGetValue(output.Name, out saved)
+                        || !readings.TryGetValue(output.Key, out current) || !Equal(current, saved.Original)) return true;
                 }
             }
             return false;
         }
 
-        internal bool Apply(ushort[] ramp)
+        internal bool Partial { get; private set; }
+        internal bool LegacyBlocked { get; private set; }
+
+        internal bool Apply(ushort[] ramp) { return Apply(ramp, delegate { return true; }); }
+
+        internal bool Apply(ushort[] ramp, Func<bool> wanted)
         {
-            if (ramp == null || ramp.Length != Words || !local.Load()) return false;
+            Partial = LegacyBlocked = false;
+            if (ramp == null || ramp.Length != Words || !wanted() || !local.Load()) return false;
             var connected = Devices();
-            Dictionary<string, Snapshot> next = null;
-            // 一次保存所有新增屏幕，再写入任何一个，避免共用硬件 LUT 时把已调色值备份。
+            var readings = new Dictionary<string, ushort[]>();
             foreach (GammaOutput output in connected)
             {
-                Snapshot saved;
-                local.Records.TryGetValue(output.Key, out saved);
-                if (saved != null && Equal(saved.Effect, ramp)) continue; // 例行补写不重复落盘。
+                if (!wanted()) return false;
+                try { readings[output.Key] = output.Read(); }
+                catch (Exception ex) { Warn("gamma read: " + ex.Message); }
+            }
+            var before = new Dictionary<string, ushort[]>();
+            Dictionary<string, Snapshot> edits = null;
+            bool newScreenBlocked = UnresolvedLegacy(connected, readings);
+            int successes = 0;
+            foreach (GammaOutput output in connected)
+            {
+                if (!wanted()) return false;
                 try
                 {
-                    ushort[] current = output.Read();
-                    if (current == null || current.Length != Words) continue;
-                    if (saved == null ? LegacyConflict(output, current) : !saved.Recognizes(current)) continue;
+                    ushort[] current;
+                    if (!readings.TryGetValue(output.Key, out current) || current == null || current.Length != Words) continue;
+                    Snapshot saved;
+                    if (local.Records.TryGetValue(output.Key, out saved))
+                    {
+                        if (!saved.Owns(current)) { Warn("gamma: external calibration retained"); continue; }
+                        if (Equal(saved.Effect, ramp) && saved.MatchesTarget(current)) { successes++; continue; }
+                        if (Equal(current, ramp)) { successes++; continue; }
+                    }
+                    else
+                    {
+                        if (newScreenBlocked)
+                        {
+                            LegacyBlocked = true;
+                            Warn("gamma: legacy backup unresolved; check original Windows calibration before retry");
+                            continue;
+                        }
+                        // An indistinguishable/no-op setting does not require ownership.
+                        if (Verified(current, ramp)) { successes++; continue; }
+                    }
+
                     ushort[] original = saved == null ? current : saved.Original;
-                    if (next == null) next = local.Copy();
-                    next[output.Key] = new Snapshot
+                    if (edits == null) edits = local.Copy();
+                    edits[output.Key] = new Snapshot
                     {
                         Original = original, Effect = (ushort[])ramp.Clone(),
-                        Previous = Equal(current, original) ? null : current,
-                        AppliedHere = saved != null && saved.AppliedHere
+                        Previous = Equal(current, original) ? null : current
                     };
+                    before[output.Key] = current;
                 }
                 catch (Exception ex) { Warn("gamma read: " + ex.Message); }
             }
-            if (next != null) local.Commit(next);
-            bool any = false;
-            foreach (GammaOutput output in connected)
+            // Back up all displays before any writes; a failed journal update prevents every new mutation.
+            if (edits != null && wanted() && local.Commit(edits))
             {
-                // 日志写入失败时，仍可刷新已有备份的旧屏，不触碰未备份的新屏。
-                Snapshot saved;
-                if (!local.Records.TryGetValue(output.Key, out saved) || !Equal(saved.Effect, ramp)) continue;
-                try
+                var verified = local.Copy();
+                var quantized = new List<KeyValuePair<GammaOutput, ushort[]>>();
+                foreach (GammaOutput output in connected)
                 {
-                    if (!saved.Recognizes(output.Read())) continue;
-                    if (output.Write(ramp))
+                    if (!wanted()) break;
+                    ushort[] prior;
+                    if (!before.TryGetValue(output.Key, out prior)) continue;
+                    try
                     {
-                        saved.AppliedHere = true;
-                        any = true;
-                        // 只记当前会话中首次写入后的实际读数，不把未知外部校准当作已写入目标。
-                        if (saved.Observed == null) saved.Observed = output.Read();
+                        if (!Equal(output.Read(), prior)) continue; // changed after prepare
+                        if (!wanted() || !output.Write(ramp)) continue;
+                        ushort[] actual = output.Read();
+                        if (!Verified(actual, ramp) || Equal(actual, prior))
+                        {
+                            Warn("gamma: driver did not confirm the requested ramp");
+                            continue;
+                        }
+                        if (Equal(actual, ramp)) successes++;
+                        else
+                        {
+                            verified[output.Key] = new Snapshot
+                            {
+                                Original = local.Records[output.Key].Original, Effect = ramp, Previous = actual
+                            };
+                            quantized.Add(new KeyValuePair<GammaOutput, ushort[]>(output, actual));
+                        }
+                    }
+                    catch (Exception ex) { Warn("gamma write: " + ex.Message); }
+                }
+                // Finish the recovery record even if a pause arrived during a driver call.
+                if (quantized.Count != 0)
+                {
+                    if (local.Commit(verified)) successes += quantized.Count;
+                    else
+                    {
+                        // Don't claim a state we can't recover. Best effort cancellation, but only
+                        // if the output still reads exactly what we just wrote.
+                        foreach (var item in quantized)
+                        {
+                            try
+                            {
+                                if (Equal(item.Key.Read(), item.Value)) item.Key.Write(before[item.Key.Key]);
+                            }
+                            catch (Exception ex) { Warn("gamma rollback: " + ex.Message); }
+                        }
                     }
                 }
-                catch (Exception ex) { Warn("gamma write: " + ex.Message); }
             }
-            return any;
+            Partial = successes > 0 && successes < connected.Count;
+            return successes > 0;
         }
 
         internal void Restore()
@@ -234,77 +297,75 @@ namespace FrameForge.Sys
             ReleaseDisplays();
             try
             {
-                Restore(local);
-                foreach (Journal journal in legacy) Restore(journal);
+                RestoreSaved();
             }
             finally { ReleaseDisplays(); }
         }
 
-        private void Restore(Journal journal)
+        private void RestoreSaved()
         {
-            if (!journal.Load() || journal.Records.Count == 0) return;
-            var next = journal.Copy();
+            if (!local.Load() || local.Records.Count == 0) return;
+            var next = local.Copy();
             foreach (GammaOutput output in Devices())
             {
-                string key = journal.Legacy ? output.Name : output.Key;
+                string key = output.Key;
                 Snapshot saved;
-                if (!journal.Records.TryGetValue(key, out saved)) continue;
+                if (!local.Records.TryGetValue(key, out saved)) continue;
                 ushort[] original = saved.Original;
                 try
                 {
                     ushort[] current = output.Read();
-                    if (!Restored(current, original))
+                    if (!Verified(current, original))
                     {
-                        // v1 只存 DISPLAYn，编号可被复用。仅在已经恢复时清理，绝不猜测写入。
-                        if (journal.Legacy)
-                        {
-                            Warn("gamma: legacy filter_gamma.dat retained; back up the file and check Windows color calibration");
-                            continue;
-                        }
-                        // 崩溃之后系统或校色工具可能已接管，不能把外部修改覆盖掉。
-                        if (!saved.Recognizes(current))
+                        // A newly quantized or foreign value without an attested snapshot is
+                        // not ours after restart. Don't turn proximity into ownership.
+                        if (!saved.Owns(current))
                         {
                             Warn("gamma: unexpected current calibration; retaining backup without overwriting");
                             continue;
                         }
-                        // 驱动可能返回 TRUE 却静默拒绝写入，必须读回全部三通道。
-                        if (current == null || !output.Write(original) || !Restored(output.Read(), original))
+                        if (current == null || !Equal(output.Read(), current) || !output.Write(original)
+                            || !Verified(output.Read(), original))
                         {
                             Warn("gamma: restore not verified; snapshot retained");
                             continue;
                         }
                     }
-                    saved.AppliedHere = false;
-                    saved.Observed = null;
                     next.Remove(key);
                 }
                 catch (Exception ex) { Warn("gamma restore: " + ex.Message); }
             }
-            if (next.Count != journal.Records.Count) journal.Commit(next);
+            if (next.Count != local.Records.Count) local.Commit(next);
         }
 
-        private static bool Equal(ushort[] a, ushort[] b)
+        internal static bool Equal(ushort[] a, ushort[] b)
         {
             if (a == null || b == null || a.Length != Words || b.Length != Words) return false;
             for (int i = 0; i < Words; i++) if (a[i] != b[i]) return false;
             return true;
         }
 
-        private static bool Restored(ushort[] actual, ushort[] expected)
+        // Constrained quantization models used only to attest readback from a known
+        // write, never to guess that some different current curve is ours.
+        private static bool Verified(ushort[] actual, ushort[] expected)
         {
             if (Equal(actual, expected)) return true;
             if (actual == null || expected == null || actual.Length != Words || expected.Length != Words) return false;
-            // GDI 要求有效数据放在 WORD 高位。仅当整张回读表确实采用 8 位对齐
-            // 或 8 位复制扩展、且每个通道的高字节均相同时，才接受驱动的量化。
-            bool aligned = true, expanded = true;
-            for (int i = 0; i < Words; i++)
+            for (int bits = 8; bits <= 14; bits += 2)
             {
-                int high = actual[i] >> 8, low = actual[i] & 255;
-                if (high != (expected[i] >> 8)) return false;
-                if (low != 0) aligned = false;
-                if (low != high) expanded = false;
+                int shift = 16 - bits, max = (1 << bits) - 1;
+                bool align = true, expanded = true, rounded = true;
+                for (int i = 0; i < Words && (align || expanded || rounded); i++)
+                {
+                    int q = expected[i] >> shift;
+                    int nearest = (expected[i] * max + 32767) / 65535;
+                    if (actual[i] != q << shift) align = false;
+                    if (actual[i] != ((q << shift) | (q >> (bits - shift)))) expanded = false;
+                    if (actual[i] != (nearest * 65535 + max / 2) / max) rounded = false;
+                }
+                if (align || expanded || rounded) return true;
             }
-            return aligned || expanded;
+            return false;
         }
 
         internal static string Hash(string input)

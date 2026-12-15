@@ -1,124 +1,125 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 
 namespace FrameForge.Sys
 {
-    /// <summary>
-    /// 加速前后帧率对比:加速前先攒一段基线,加速稳定后再取中位数比较。
-    /// 只读数据,不做任何系统修改;差异太小时直接说"基本持平",不甩误导性的负数。
-    /// </summary>
+    /// <summary>同一游戏/采集代的近期连续帧率比较；没有可靠的前后样本就不显示收益。</summary>
     public sealed class PerfCompare
     {
-        private const double BaseWindow = 10;   // 加速前保留多长的基线
-        private const double SettleDelay = 12;  // 加速后多久出结论
-        private const double PostWindow = 4;    // 结论只取最后几秒,避开刚加速的抖动
-        private const double FlatPct = 3;       // 差值小于这个百分比视为持平
+        private const double BaseWindow = 10;
+        private const double SettleDelay = 12;
+        private const double PostWindow = 4;
+        private const double MaxGap = 1.25;
+        private const double FlatPct = 3;
+        private static readonly Stopwatch Clock = Stopwatch.StartNew();
 
         private struct Sample
         {
-            public double T;
-            public double Fps;
-            public double Low;
+            public double T, Fps, Low;
         }
 
         private readonly List<Sample> pre = new List<Sample>();
         private readonly List<Sample> post = new List<Sample>();
-        private bool active;
-        private bool invalid;      // 没有可信的加速前基线,这一轮不比较
-        private DateTime start;
-        private double baseFps;
-        private double baseLow;
-        private bool hasLow;
+        private int pid = -1;
+        private long generation;
+        private bool active, invalid;
+        private double start, last = double.NegativeInfinity, baseFps, baseLow;
         private string result = "";
 
-        public bool Armed { get { return active && result.Length == 0; } }
+        public bool Armed { get { return active && !invalid && result.Length == 0; } }
 
-        /// <summary>每跳调用一次。boosting 为 false 时积累加速前基线,为 true 时开始计时。</summary>
-        public void Feed(bool boosting, double fps, double low)
+        public void Feed(int gamePid, long streamGeneration, bool boosting, double fps, double low)
         {
-            if (fps <= 1) return;
-            DateTime now = DateTime.UtcNow;
-            double t = now.Ticks / (double)TimeSpan.TicksPerSecond;
+            FeedAt(gamePid, streamGeneration, boosting, fps, low, Clock.Elapsed.TotalSeconds);
+        }
 
+        private void FeedAt(int gamePid, long streamGeneration, bool boosting, double fps, double low, double t)
+        {
+            // 先接收进程/采集代变化和丢帧事件，再处理可用帧，避免复用无关基线。
+            if (gamePid != pid || streamGeneration != generation || t < last)
+            {
+                Reset();
+                pid = gamePid;
+                generation = streamGeneration;
+            }
+            if (gamePid <= 0) { Reset(); return; }
+            bool valid = fps > 1 && fps <= 100000;
             if (!boosting)
             {
-                active = false;
-                invalid = false;
-                start = DateTime.MinValue;
+                if (active || !valid || t - last > MaxGap) pre.Clear();
+                active = invalid = false;
                 result = "";
                 post.Clear();
-                pre.Add(new Sample { T = t, Fps = fps, Low = low });
-                Trim(pre, t, BaseWindow);
+                if (valid)
+                {
+                    pre.Add(new Sample { T = t, Fps = fps, Low = low });
+                    Trim(pre, t, BaseWindow);
+                    last = t;
+                }
+                else last = double.NegativeInfinity;
                 return;
             }
 
             if (!active)
             {
                 active = true;
-                start = now;
+                start = t;
                 result = "";
                 post.Clear();
-
-                // 基线必须是"游戏真在出帧"的一段连续数据。以前基线不够时会拿
-                // 加速后的第一帧顶替,而那一帧往往还是加载画面/菜单(正好卡在
-                // 刷新率上限),于是 15 分钟一局会被判成 -25%。宁可不出结论。
-                invalid = pre.Count < 15 || (pre[pre.Count - 1].T - pre[0].T) < 5.0;
-                if (invalid)
+                Trim(pre, t, BaseWindow);
+                invalid = !valid || !Enough(pre, t, 15, 5.0);
+                if (!invalid)
                 {
-                    Log.Write("perf: baseline too short (" + pre.Count + " samples), skip compare");
-                    return;
+                    baseFps = Median(pre, true);
+                    baseLow = Median(pre, false);
                 }
-
-                // 基线取加速前最后 10 秒的中位数,场景抖动能被摊平。
-                baseFps = Median(pre, true);
-                baseLow = Median(pre, false);
-                hasLow = baseLow > 0;
+                pre.Clear();
             }
             if (invalid) return;
+            if (!valid || t - last > MaxGap)
+            {
+                invalid = true;
+                post.Clear();
+                result = "";
+                return;
+            }
 
+            last = t;
             post.Add(new Sample { T = t, Fps = fps, Low = low });
-            Trim(post, t, SettleDelay);
-
-            if (result.Length == 0 && (now - start).TotalSeconds >= SettleDelay)
-                result = Build(t);
+            Trim(post, t, PostWindow);
+            if (result.Length == 0 && t - start >= SettleDelay && Enough(post, t, 10, 3.0))
+                result = Build();
         }
 
         public string Text() { return result; }
 
         public void Reset()
         {
-            active = false;
-            invalid = false;
-            start = DateTime.MinValue;
+            active = invalid = false;
+            start = baseFps = baseLow = 0;
+            last = double.NegativeInfinity;
             result = "";
-            baseFps = 0;
-            baseLow = 0;
-            hasLow = false;
             pre.Clear();
             post.Clear();
         }
 
-        /// <summary>用最近 4 秒的中位数下结论,单个卡顿尖峰不会把数字带偏。</summary>
-        private string Build(double now)
+        private static bool Enough(List<Sample> points, double now, int count, double span)
         {
-            var win = new List<Sample>();
-            for (int i = 0; i < post.Count; i++)
-                if (post[i].T >= now - PostWindow) win.Add(post[i]);
-            if (win.Count < 3) win = post;
-            if (win.Count == 0 || baseFps <= 0) return "";
+            return points.Count >= count && now - points[points.Count - 1].T <= MaxGap
+                && points[points.Count - 1].T - points[0].T >= span;
+        }
 
-            double nowFps = Median(win, true);
-            double nowLow = Median(win, false);
-            if (nowFps <= 0) return "";
-
+        private string Build()
+        {
+            double nowFps = Median(post, true);
+            double nowLow = Median(post, false);
+            if (nowFps <= 0 || baseFps <= 0) return "";
             double pct = (nowFps - baseFps) / baseFps * 100.0;
-            if (Math.Abs(pct) < FlatPct)
-                return I18n.T("perf.flat", baseFps, nowFps);
-
+            if (Math.Abs(pct) < FlatPct) return I18n.T("perf.flat", baseFps, nowFps);
             string delta = (pct >= 0 ? "+" : "") + pct.ToString("0") + "%";
             string s = I18n.T("perf.line", baseFps, nowFps, delta);
-            if (hasLow && baseLow > 0 && nowLow > 0)
-                s += " · " + I18n.T("perf.low", baseLow, nowLow);
+            if (baseLow > 0 && nowLow > 0) s += " · " + I18n.T("perf.low", baseLow, nowLow);
             return s;
         }
 
@@ -127,22 +128,44 @@ namespace FrameForge.Sys
             int i = 0;
             while (i < list.Count && list[i].T < now - span) i++;
             if (i > 0) list.RemoveRange(0, i);
-            // 长时间挂着也不让列表无限长。
             if (list.Count > 600) list.RemoveRange(0, list.Count - 600);
         }
 
         private static double Median(List<Sample> list, bool fps)
         {
-            if (list.Count == 0) return 0;
             var v = new List<double>(list.Count);
-            for (int i = 0; i < list.Count; i++)
+            foreach (Sample s in list)
             {
-                double x = fps ? list[i].Fps : list[i].Low;
-                if (x > 0) v.Add(x);
+                double x = fps ? s.Fps : s.Low;
+                if (x > 0 && x <= 100000) v.Add(x);
             }
             if (v.Count == 0) return 0;
             v.Sort();
-            return v[v.Count / 2];
+            int mid = v.Count / 2;
+            return (v.Count & 1) == 0 ? (v[mid - 1] + v[mid]) / 2 : v[mid];
+        }
+
+        internal static bool SelfTest(out string note)
+        {
+            var cmp = new PerfCompare();
+            for (int i = 0; i < 30; i++) cmp.FeedAt(51, 7, false, 60, 50, i * 0.2);
+            cmp.FeedAt(51, 7, false, -1, -1, 120);
+            cmp.FeedAt(51, 7, true, 120, 100, 180);
+            cmp.FeedAt(51, 7, true, 120, 100, 195);
+            bool ok = cmp.Text().Length == 0;
+            cmp.Reset();
+            for (int i = 0; i < 40; i++) cmp.FeedAt(51, 7, false, 60, 50, i * 0.2);
+            cmp.FeedAt(51, 7, true, 120, 100, 8);
+            cmp.FeedAt(51, 7, true, 120, 100, 25);
+            ok &= cmp.Text().Length == 0;
+            cmp.Reset();
+            for (int i = 0; i < 40; i++) cmp.FeedAt(51, 7, false, 60, 50, i * 0.2);
+            for (int i = 40; i < 110; i++) cmp.FeedAt(51, 7, true, 90, 75, i * 0.2);
+            ok &= cmp.Text().IndexOf("+50%", StringComparison.Ordinal) >= 0;
+            cmp.FeedAt(51, 8, true, 90, 75, 22);
+            ok &= cmp.Text().Length == 0;
+            note = "stale/gapped/one-sample rejected; continuous fixture +50%; capture generation invalidates";
+            return ok;
         }
     }
 }

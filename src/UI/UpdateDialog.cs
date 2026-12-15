@@ -10,7 +10,7 @@ namespace FrameForge.UI
 {
     /// <summary>
     /// 发现新版本时的提示框。新版带 exe 与 .sha256 时可以直接下载安装:
-    /// 校验通过后退出,由临时脚本替换并重启;没有资产时退回打开发布页。
+    /// 校验通过才退出，由原子替换助手启动并确认新版；缺少资产时可打开发布页。
     /// </summary>
     public sealed class UpdateDialog : Form
     {
@@ -21,7 +21,7 @@ namespace FrameForge.UI
         private string error = "";
         private bool downloading;
 
-        /// <summary>true 表示用户点了下载安装,主窗体随后退出让脚本接管。</summary>
+        /// <summary>true 表示更新助手已确认接管，主窗体可以正常关闭。</summary>
         public bool InstallRequested;
 
         public UpdateDialog(string currentVersion, string latestVersion)
@@ -94,7 +94,7 @@ namespace FrameForge.UI
                 string err = UpdateCheck.DownloadAndInstall(delegate(int pct)
                 {
                     SetButtonText(I18n.T("upd.downloading", pct));
-                });
+                }, latest);
                 Finish(err);
             });
             t.IsBackground = true;
@@ -161,6 +161,13 @@ namespace FrameForge.UI
         {
             int textW = TextRenderer.MeasureText(text, Theme.F(9.5f, FontStyle.Bold)).Width;
             return Math.Max(Ui.Px(minimum), textW + Ui.Px(32));
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            // Alt+F4 cannot leave a background installation waiting for an unrelated exit.
+            if (downloading && e.CloseReason == CloseReason.UserClosing) e.Cancel = true;
+            base.OnFormClosing(e);
         }
 
         protected override void OnResize(EventArgs e)

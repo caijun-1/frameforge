@@ -6,7 +6,8 @@ namespace FrameForge.Sys
     /// <summary>
     /// 一个 PresentMon --process_id / --v1_metrics 读取线程独享一个实例。
     /// 地址只是进程内的交换链标识，并不能直接告诉我们哪个窗口是主画面。
-    /// 选举只看各链最近的活跃度，统计和波形只收被选中的那条链。
+    /// 冷启动利用显示模式和稳定出帧选择可见的主链。确认后保持粘性，
+    /// 不因为视频、菜单或其它窗口提交更快就把它当成游戏主画面。
     /// </summary>
     internal sealed class FpsSwapChains
     {
@@ -16,15 +17,19 @@ namespace FrameForge.Sys
             internal double Last = -1;
             internal int Presents;
             internal int Visible;
+            internal int Hardware;
+            internal int Independent;
         }
 
         private readonly int targetPid;
-        private int pidCol = -1, chainCol = -1, timeCol = -1, msCol = -1, droppedCol = -1, lastCol;
+        private int pidCol = -1, chainCol = -1, timeCol = -1, msCol = -1, droppedCol = -1, modeCol = -1, lastCol;
+        internal bool HasHeader { get { return timeCol >= 0 && msCol >= 0; } }
         // 限制频繁重建交换链时的状态量；正常游戏通常只有一两条。
         private readonly Chain[] chains = new Chain[16];
-        private Chain primary, challenger, confirmed, published;
-        private bool applicationFirst;
-        private double roundStart = -1, lastPublished = -1;
+        private Chain primary, published;
+        private bool applicationFirst, settled;
+        private double openedAt = -1, lastPublished = -1;
+        private const double Warmup = 0.75;
 
         internal FpsSwapChains(int targetPid)
         {
@@ -33,8 +38,14 @@ namespace FrameForge.Sys
 
         internal bool TryAccept(string csvLine, out double t, out double ms, out bool changed)
         {
+            bool observed;
+            return TryAccept(csvLine, out t, out ms, out changed, out observed);
+        }
+
+        internal bool TryAccept(string csvLine, out double t, out double ms, out bool changed, out bool observed)
+        {
             t = ms = 0;
-            changed = false;
+            changed = observed = false;
             if (string.IsNullOrEmpty(csvLine)) return false;
             if (csvLine.IndexOf("TimeInSeconds", StringComparison.OrdinalIgnoreCase) >= 0
                 && ReadHeader(csvLine)) return false;
@@ -44,6 +55,7 @@ namespace FrameForge.Sys
             // OpenGL / Vulkan 可能明确给 0，不能因此丢掉整场。列存在但数据损坏则跳过。
             ulong address = 0;
             bool dropped = false;
+            int mode = 0;
             int cursor = 0;
             for (int i = 0; i <= lastCol; i++)
             {
@@ -61,8 +73,10 @@ namespace FrameForge.Sys
                 if (i == timeCol || i == msCol)
                 {
                     double value;
-                    if (!double.TryParse(csvLine.Substring(start, end - start), NumberStyles.Float,
-                        CultureInfo.InvariantCulture, out value)) return false;
+                    string field = csvLine.Substring(start, end - start);
+                    if (i == msCol && (field.Length == 0 || string.Equals(field, "NA", StringComparison.OrdinalIgnoreCase)))
+                        value = 0; // 用同一交换链的实际时间差补缺失帧时，不能伪造数据。
+                    else if (!double.TryParse(field, NumberStyles.Float, CultureInfo.InvariantCulture, out value)) return false;
                     if (i == timeCol) t = value; else ms = value;
                 }
                 else if (i == pidCol)
@@ -81,26 +95,57 @@ namespace FrameForge.Sys
                         CultureInfo.InvariantCulture, out address)) return false;
                 }
                 else if (i == droppedCol) dropped = end - start == 1 && csvLine[start] == '1';
+                else if (i == modeCol)
+                {
+                    if (FieldEquals(csvLine, start, end, "Hardware: Independent Flip")
+                        || FieldEquals(csvLine, start, end, "Hardware: Legacy Flip")) mode = 2;
+                    else if (FieldEquals(csvLine, start, end, "Hardware Composed: Independent Flip")) mode = 1;
+                }
             }
-            if (!(t >= 0 && t < double.MaxValue && ms > 0 && ms <= 5000)) return false;
+            if (!(t >= 0 && t < double.MaxValue && ms >= 0 && ms < double.MaxValue)) return false;
 
             Chain row = Find(address);
             if (t <= row.Last) return false; // 同链时间倒退或重复，不能倒灌进有序环形队列。
-            if (roundStart < 0) roundStart = t;
-            if (t - roundStart >= 0.25 - 1e-7) Elect(t);
-            // 必须等候选链在下一轮确实又提交一帧，再交接。否则跨轮边界的
-            // 瞬时弹窗可能刚好连赢两轮、随即消失，留下没有任何帧的“主链”。
-            // 主链静默则允许持续出帧的低频菜单直接接管，不要求它达到最低帧率。
-            if (primary == null || (primary != row && (row == confirmed || t - primary.Last > 5.0
-                || (t - primary.Last >= 0.8 && row.Last > primary.Last))))
-            {
-                primary = row;
-                challenger = confirmed = null;
-            }
+            double previous = row.Last;
+            observed = true;
+            if (openedAt < 0) openedAt = t;
             row.Last = t;
-            row.Presents++;
-            if (!dropped) row.Visible++;
-            if (row != primary) return false;
+
+            if (!settled)
+            {
+                row.Presents++;
+                if (!dropped)
+                {
+                    row.Visible++;
+                    if (mode > 0) row.Hardware++;
+                    if (mode == 2) row.Independent++;
+                }
+            }
+            if (primary == null) primary = row;
+            else if (primary != row && (t - primary.Last > 5.0 ||
+                (t - primary.Last >= 0.8 && previous > primary.Last))) primary = row;
+
+            if (!settled && t - openedAt >= Warmup - 1e-7)
+            {
+                SelectInitial(t);
+                settled = true;
+            }
+
+            if (row != primary || t <= lastPublished) return false;
+            if (ms == 0 && previous >= 0) ms = 1000 * (t - previous);
+            if (ms == 0) return false;
+            // 超过五秒的首次回帧只建立新窗口；不把锁屏/加载间隔冒充帧时间。
+            if (ms > 5000)
+            {
+                if (lastPublished >= 0 && t - lastPublished > 5.0)
+                {
+                    // 先报告窗口已重置；没有可用帧时间，两条有效记录后再产生 FPS。
+                    published = null;
+                    lastPublished = -1;
+                    changed = true;
+                }
+                return false;
+            }
 
             // 切链或整个五秒窗口已过期时，第一行前必须连同旧图表一起清空。
             changed = published != null && (row != published || t - lastPublished > 5.0);
@@ -122,32 +167,37 @@ namespace FrameForge.Sys
             return chains[oldest] = new Chain { Address = address };
         }
 
-        private void Elect(double t)
+        private void SelectInitial(double t)
         {
-            // 只用 Dropped 作为选择主画面的线索；选定后仍按所有 Present 统计，
-            // 不是仅统计扫描到屏幕的帧。若无显示信息，则比较实际提交量。
             Chain best = primary;
-            bool anyVisible = false;
-            for (int i = 0; i < chains.Length && chains[i] != null; i++)
-                if (chains[i].Visible > 0) anyVisible = true;
-            int incumbent = anyVisible ? primary.Visible : primary.Presents;
-            int score = incumbent;
+            int score = StartupScore(primary, t);
             for (int i = 0; i < chains.Length && chains[i] != null; i++)
             {
                 Chain c = chains[i];
-                int value = anyVisible ? c.Visible : c.Presents;
-                if (value > score && t - c.Last <= 0.4) { best = c; score = value; }
-                c.Presents = c.Visible = 0;
+                int value = StartupScore(c, t);
+                if (value > score) { best = c; score = value; }
             }
+            primary = best;
+        }
 
-            // 至少连续两轮领先 20% 且每轮领先两帧；同频、偶发弹窗和短暂卡顿不抢主链。
-            if (best != primary && score >= incumbent * 1.2 && score >= incumbent + 2)
-            {
-                confirmed = best == challenger ? best : null;
-                challenger = best;
-            }
-            else challenger = confirmed = null;
-            roundStart = t;
+        private static int StartupScore(Chain c, double t)
+        {
+            if (c == null || t - c.Last > 0.4) return -1;
+            // Direct flip 是显示器实际扫描的线索，不是窗口句柄。至少两个样本且过半才采用。
+            int mode = c.Independent >= 2 && c.Independent >= c.Visible * 0.5 ? 2
+                : c.Hardware >= 2 && c.Hardware >= c.Visible * 0.5 ? 1 : 0;
+            // 冷启动时区分低频附属链与持续呈现，速率证据封顶（约 50 Hz），
+            // 60 / 120 FPS 均不因更快获胜。没有 HWND 时平局保留先选中的活动链。
+            int active = Math.Min(37, c.Visible > 0 ? c.Visible : droppedFallback(c));
+            return (c.Visible > 0 ? 1000 : 0) + mode * 100 + active;
+        }
+
+        private static int droppedFallback(Chain c) { return Math.Min(8, c.Presents); }
+
+        private static bool FieldEquals(string line, int start, int end, string key)
+        {
+            return end - start == key.Length &&
+                string.Compare(line, start, key, 0, key.Length, StringComparison.OrdinalIgnoreCase) == 0;
         }
 
         // 仅表头做一次切分，取列时兼容引号、BOM、大小写和旧版帧时间列名。
@@ -163,12 +213,14 @@ namespace FrameForge.Sys
             pidCol = Column(cols, "ProcessID");
             chainCol = Column(cols, "SwapChainAddress");
             droppedCol = Column(cols, "Dropped");
+            modeCol = Column(cols, "PresentMode");
             applicationFirst = Column(cols, "Application") == 0 && pidCol == 1 && chainCol == 2;
-            lastCol = Math.Max(Math.Max(timeCol, msCol), Math.Max(Math.Max(pidCol, chainCol), droppedCol));
+            lastCol = Math.Max(Math.Max(timeCol, msCol), Math.Max(Math.Max(pidCol, chainCol), Math.Max(droppedCol, modeCol)));
             // 新的表头可能改变了列语义；保留 published 以通知外层重置。
             Array.Clear(chains, 0, chains.Length);
-            primary = challenger = confirmed = null;
-            roundStart = -1;
+            primary = null;
+            openedAt = lastPublished = -1;
+            settled = false;
             return true;
         }
 
@@ -263,6 +315,31 @@ namespace FrameForge.Sys
             if (accepted != 60 || switched != 1
                 || stream.TryAccept("x,42,1,0,2.9,12", out t, out ms, out reset)) return false;
 
+            detail = "persistent 120 FPS side chain cannot steal active 60 FPS main";
+            var sticky = new FpsSwapChains(42);
+            sticky.TryAccept("ProcessID,SwapChainAddress,PresentMode,Dropped,TimeInSeconds,MsBetweenPresents",
+                out t, out ms, out reset);
+            int mainRows = 0, sideRows = 0, switches = 0;
+            for (int i = 0; i < 1200; i++)
+            {
+                string stamp = (i / 120.0).ToString("F7", CultureInfo.InvariantCulture);
+                if (i % 2 == 0 && sticky.TryAccept(
+                    "42,0x1,Hardware: Independent Flip,0," + stamp + ",16.6667", out t, out ms, out reset))
+                {
+                    mainRows++;
+                    if (reset) switches++;
+                }
+                if (i >= 120 && sticky.TryAccept(
+                    "42,0x2,Composed: Flip,0," + stamp + ",8.3333", out t, out ms, out reset)) sideRows++;
+            }
+            if (mainRows != 600 || sideRows != 0 || switches != 0) return false;
+
+            detail = "missing frame time uses trace timestamp, not a synthetic default";
+            sticky.TryAccept("ProcessID,SwapChainAddress,TimeInSeconds,MsBetweenPresents", out t, out ms, out reset);
+            if (sticky.TryAccept("42,3,1.000,0", out t, out ms, out reset)
+                || !sticky.TryAccept("42,3,1.020,NA", out t, out ms, out reset)
+                || !reset || Math.Abs(ms - 20) > 0.001) return false;
+
             detail = "main chain disappears / five-second gap";
             bool moved = false;
             for (int i = 0; i < 36; i++)
@@ -294,7 +371,7 @@ namespace FrameForge.Sys
             values[0] = 250;
             Aggregate(values, values.Length, accepted, 299.0 / 60.0, out fps, out low1, out low01);
             detail = string.Format(CultureInfo.InvariantCulture,
-                "60+30={0:0.0}, 1%={1:0.0}, 0.1%={2:0.0}, switch/gap/PID/legacy OK", fps, low1, low01);
+                "60+30={0:0.0}, 1%={1:0.0}, 0.1%={2:0.0}; persistent 120 side held, switch/gap/PID/legacy OK", fps, low1, low01);
             return fps == 60 && Math.Abs(low1 - 60) < 0.001 && Math.Abs(low01 - 4) < 0.001;
         }
     }

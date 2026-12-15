@@ -87,14 +87,10 @@ namespace FrameForge.Sys
 
         private readonly List<RegSaved> regSaved = new List<RegSaved>();
         private readonly List<Suspended> suspended = new List<Suspended>();
-        private readonly List<TamedProc> tamed = new List<TamedProc>();
-        private readonly List<int> steeredTids = new List<int>();
         private readonly AffinityEngine affinity = new AffinityEngine();
         private readonly InterruptEngine irq = new InterruptEngine();
 
         private string prevScheme = "";
-        private Guid prevOverlayGuid = Guid.Empty;
-        private bool overlayApplied;
         private uint prevPriority;
         private bool timerSet;
         private static readonly object timerStateGate = new object();
@@ -106,16 +102,65 @@ namespace FrameForge.Sys
         private bool needPower;
         private bool needTimer;
         private Transaction currentTx;
+        private readonly object lifecycleGate = new object();
+        private bool disposed;
+        private CorePolicy? runtimeCorePolicy;
 
         // 看门狗跟随父进程生命周期；异常退出后下一次加速允许重新拉起。
         private static readonly object WatchdogLock = new object();
         private static Process watchdogProcess;
+        private static bool watchdogReady;
+        internal const string WatchdogEventPrefix = @"Local\FrameForge.WatchdogReady.";
 
         // 核心调度策略层：Auto 保持零回归，非 Auto 只做候选过滤。
-        private readonly ICoreScheduler coreScheduler = new CoreScheduler();
+        private readonly CoreScheduler coreScheduler = new CoreScheduler();
         public ICoreScheduler CoreScheduler { get { return coreScheduler; } }
 
-        public bool Active;
+        public BoostEngine()
+        {
+            affinity.BeforeMask = StageAffinityMask;
+            affinity.BeforeCpuSets = StageCpuSets;
+            coreScheduler.ConfigureJournal(StageAffinityMask, StageCpuSets);
+            irq.BeforeApply = StageIrq;
+        }
+
+        private bool StageAffinityMask(int pid, string name, long oldMask, long newMask)
+        {
+            return StageAffinity(pid, name, ActionKind.AFFINITY_MASK, HexStr(oldMask), HexStr(newMask));
+        }
+
+        private bool StageCpuSets(int pid, string name, uint[] oldIds, uint[] newIds)
+        {
+            return StageAffinity(pid, name, ActionKind.CPU_SETS, BoostJournal.EncodeCpuSets(oldIds), BoostJournal.EncodeCpuSets(newIds));
+        }
+
+        private bool StageAffinity(int pid, string name, ActionKind kind, string old, string value)
+        {
+            Transaction tx = currentTx;
+            if (tx == null || tx.JournalWriteFailed) return false;
+            ProcessGuard guard = BoostJournal.MakeGuard(pid, name, -1);
+            if (guard.StartTime <= 0) return false;
+            if (old == value) return true;
+            BoostJournal.NewAction(tx, kind, guard, old, value).Attempted = true;
+            return SaveRequired(tx);
+        }
+
+        private bool StageIrq(string path, bool exists, object policy, object mask, byte[] next)
+        {
+            Transaction tx = currentTx;
+            if (tx == null || tx.JournalWriteFailed) return false;
+            byte[] oldMask = mask as byte[];
+            JournalAction action = BoostJournal.NewAction(tx, ActionKind.IRQ_AFFINITY, null,
+                BoostJournal.Base64(oldMask), BoostJournal.Base64(next));
+            action.Path = path;
+            action.Name = BoostJournal.EncodeIrqMeta(policy is int ? (int)policy : -1, policy is int, oldMask != null);
+            action.Existed = exists;
+            action.CreatedKey = !exists;
+            action.Attempted = true;
+            return SaveRequired(tx);
+        }
+
+        public volatile bool Active;
         public int GamePid = -1;
         public string GameName = "";
         /// <summary>实际生效的优先级档位,-1 表示这次没有改优先级。</summary>
@@ -190,7 +235,7 @@ namespace FrameForge.Sys
                 Transaction tx = currentTx;
                 if (tx == null) return;
                 tx.Res = SystemResourceArbiter.Instance.Snapshot();
-                BoostJournal.Save(tx);
+                SaveRequired(tx);
             }
             catch (Exception ex) { Log.Write("boost persist ownership: " + ex.Message); }
         }
@@ -758,11 +803,22 @@ namespace FrameForge.Sys
 
         public BoostResult Apply(BoostPlan plan, int gamePid, string gameName)
         {
+            return Apply(plan, gamePid, gameName, null);
+        }
+
+        internal BoostResult Apply(BoostPlan plan, int gamePid, string gameName, CorePolicy? profilePolicy)
+        {
+            lock (lifecycleGate)
+                return disposed ? new BoostResult { Error = "closing" } : ApplyCore(plan, gamePid, gameName, profilePolicy);
+        }
+
+        private BoostResult ApplyCore(BoostPlan plan, int gamePid, string gameName, CorePolicy? profilePolicy)
+        {
             var r = new BoostResult();
             if (plan == null || !plan.Any) { r.Error = "empty"; return r; }
             if (gamePid <= 0) { r.Error = "nogame"; return r; }
             if (Active) Restore();
-            if (!BoostJournal.RecoverBeforeNew(OwnerKind.ONE_SHOT, true))
+            if (!BoostJournal.RecoverBeforeNew(OwnerKind.ONE_SHOT))
             {
                 r.Error = "pending-recovery";
                 return r;
@@ -779,7 +835,7 @@ namespace FrameForge.Sys
             int gameSid = -1;
             try { using (Process gp = Process.GetProcessById(gamePid)) gameSid = gp.SessionId; }
             catch { }
-            CorePolicy policy = CoreConfig.Policy();
+            CorePolicy policy = profilePolicy ?? CoreConfig.Policy();
             bool willSteer = plan.Priority && !plan.IdealCpu && policy != CorePolicy.SingleCcd;
             bool willIdealAll = plan.IdealCpu && policy == CorePolicy.Auto;
             bool useSchedulerAffinity = plan.Affinity && policy == CorePolicy.SingleCcd;
@@ -789,14 +845,20 @@ namespace FrameForge.Sys
             BackgroundProc[] suspendCandidates = null;
             BuildPreparedActions(tx, plan, gamePid, GameName, gameSid, policy,
                 willSteer, useSchedulerAffinity, out suspendCandidates);
+            // Persist the prepared transaction, then wait for a watcher before any native writes.
+            if (tx.Actions.Count == 0)
+                BoostJournal.NewAction(tx, ActionKind.MEMORY_TRIM, null, "", "").Revertible = false;
+            if (!BoostJournal.PrepareGuarded(tx, EnsureWatchdog, out r.Error))
+            {
+                ResetUnappliedState();
+                return r;
+            }
             currentTx = tx;
-            tx.State = TxState.PREPARED;
-            BoostJournal.Save(tx);
-            tx.State = TxState.APPLYING;
+            runtimeCorePolicy = profilePolicy;
 
             // ===== 阶段二：逐类改动，每个确认点原子落盘 =====
             string priorityFail = "";
-            if (plan.Priority)
+            if (!tx.JournalWriteFailed && plan.Priority)
             {
                 int applied;
                 if (ApplyPriority(gamePid, plan.PriorityLevel, tx, out priorityFail, out applied))
@@ -811,7 +873,7 @@ namespace FrameForge.Sys
             }
 
             // ideal 双写修复（§B3.2 第 2 条）：TrySteer 与 ApplyIdealCpu 只保留一个写入者。
-            if (willSteer)
+            if (!tx.JournalWriteFailed && willSteer)
             {
                 try
                 {
@@ -823,7 +885,7 @@ namespace FrameForge.Sys
                 catch (Exception ex)
                 { Log.Write("boost steer: " + ex.Message); Confirm(tx, ActionKind.IDEAL_CPU, false, ex.Message, ""); }
             }
-            else if (willIdealAll)
+            else if (!tx.JournalWriteFailed && willIdealAll)
             {
                 try
                 {
@@ -835,7 +897,7 @@ namespace FrameForge.Sys
             }
 
             // 核心调度策略层：不新建执行器，SingleCcd 走 AffinityEngine 的显式 mask。
-            if (useSchedulerAffinity)
+            if (!tx.JournalWriteFailed && useSchedulerAffinity)
             {
                 try
                 {
@@ -851,7 +913,7 @@ namespace FrameForge.Sys
                 }
                 catch (Exception ex) { Log.Write("boost core scheduler: " + ex.Message); Confirm(tx, ActionKind.AFFINITY_MASK, false, ex.Message, ""); }
             }
-            else if (plan.Affinity)
+            else if (!tx.JournalWriteFailed && plan.Affinity)
             {
                 try
                 {
@@ -860,15 +922,12 @@ namespace FrameForge.Sys
                     r.AffinityCores = a.Cores;
                     r.AffinityMoved = a.Moved;
                     Confirm(tx, ActionKind.AFFINITY_MASK, a.Ok, a.Error, "");
-                    // 被挪走的进程原掩码在 Apply 时才知道，补记进同一事务（status 已确认）。
-                    AppendMovedAffinityActions(tx, gamePid, GameName, gameSid);
-                    BoostJournal.Save(tx);
                 }
                 catch (Exception ex)
                 { Log.Write("boost affinity: " + ex.Message); Confirm(tx, ActionKind.AFFINITY_MASK, false, ex.Message, ""); }
             }
 
-            if (plan.Irq)
+            if (!tx.JournalWriteFailed && plan.Irq)
             {
                 try
                 {
@@ -881,42 +940,38 @@ namespace FrameForge.Sys
                 catch (Exception ex)
                 { Log.Write("boost irq: " + ex.Message); Confirm(tx, ActionKind.IRQ_AFFINITY, false, ex.Message, ""); }
             }
-            if (plan.PowerPlan)
+            if (!tx.JournalWriteFailed && plan.PowerPlan)
             {
-                bool ok = ApplyPowerPlan();
+                bool ok = ApplyPowerPlan(tx);
                 if (ok) r.PowerOk = 1;
                 Confirm(tx, ActionKind.POWER_SCHEME, ok, ok ? "" : "power-refused", "");
             }
-            if (plan.Timer)
+            if (!tx.JournalWriteFailed && plan.Timer)
             {
                 bool ok = ApplyTimer();
                 if (ok) r.TimerOk = 1;
                 Confirm(tx, ActionKind.TIMER_RESOLUTION, ok, ok ? "" : "timer-refused", "");
             }
-            if (plan.Dvr)
+            if (!tx.JournalWriteFailed && plan.Dvr)
             {
-                bool ok = ApplyDvr();
+                bool ok = ApplyDvr(tx);
                 if (ok) r.DvrOk = 1;
                 Confirm(tx, ActionKind.REG_DWORD, ok, ok ? "" : "dvr-refused", "");
             }
-            if (plan.Memory)
+            if (!tx.JournalWriteFailed && plan.Memory)
             {
                 try
                 {
-                    // A-9：与实时加速共享节流窗口，避免反复挤压游戏工作集。
-                    if (SystemResourceArbiter.TryNoteMemoryTrim())
-                    {
-                        OptimizeResult m = MemEngine.Optimize(OptimizeLevel.Standard, gamePid, null, false);
-                        r.MemReleased = m.Released;
-                        r.MemoryOk = m.Released > 0 ? 1 : 0;
-                    }
-                    Confirm(tx, ActionKind.MEMORY_TRIM, true, "",
+                    OptimizeResult m = MemEngine.Optimize(OptimizeLevel.Standard, gamePid, null, false);
+                    r.MemReleased = m.Released;
+                    r.MemoryOk = m.Released > 0 ? 1 : 0;
+                    Confirm(tx, ActionKind.MEMORY_TRIM, !m.Deferred, m.Deferred ? "memory trim deferred" : "",
                         r.MemReleased.ToString(CultureInfo.InvariantCulture));
                 }
                 catch (Exception ex)
                 { Log.Write("boost memory: " + ex.Message); Confirm(tx, ActionKind.MEMORY_TRIM, false, ex.Message, ""); }
             }
-            if (plan.Background && suspendCandidates != null)
+            if (!tx.JournalWriteFailed && plan.Background && suspendCandidates != null)
             {
                 try { r.Suspended = SuspendBackground(gamePid, suspendCandidates, tx); }
                 catch (Exception ex) { Log.Write("boost suspend: " + ex.Message); }
@@ -927,7 +982,7 @@ namespace FrameForge.Sys
             r.Ok = r.PriorityOk + r.PowerOk + r.TimerOk + r.DvrOk + r.MemoryOk + r.AffinityOk + r.IrqOk > 0
                 || r.IdealOk > 0 || r.Suspended > 0;
             r.NeedAdmin = !IsAdmin && (r.PowerOk == 0 || r.TimerOk == 0);
-            Active = true;
+            Active = r.Ok;
 
             // 把「请求了什么、哪些没生效」记清楚:界面只报确认生效的数量。
             r.Requested = (plan.Priority ? 1 : 0) + (plan.PowerPlan ? 1 : 0) + (plan.Timer ? 1 : 0)
@@ -947,8 +1002,16 @@ namespace FrameForge.Sys
             // COMMITTED：原子落盘；此后 journal 即"待还原凭据"。
             tx.Res = SystemResourceArbiter.Instance.Snapshot();
             tx.State = TxState.COMMITTED;
-            BoostJournal.Save(tx);
-            StartWatchdog();
+            if (!tx.JournalWriteFailed) SaveRequired(tx);
+            if (tx.JournalWriteFailed || !r.Ok)
+            {
+                // PENDING is enough to recover an attempted write even if confirmation failed.
+                bool failedToPersist = tx.JournalWriteFailed;
+                Active = true;
+                RestoreCore();
+                r.Ok = false;
+                if (failedToPersist) r.Error = "journal-write";
+            }
 
             Log.Write("boost apply pid=" + gamePid + " ok=" + (r.Ok ? "1" : "0")
                 + " prio=" + r.PriorityOk + (priorityFail.Length > 0 ? "(" + priorityFail + ")" : "")
@@ -960,6 +1023,24 @@ namespace FrameForge.Sys
                 + " ideal=" + r.IdealOk + "t"
                 + " tx=" + tx.TxId + " actions=" + tx.Actions.Count);
             return r;
+        }
+
+        private void ResetUnappliedState()
+        {
+            currentTx = null;
+            runtimeCorePolicy = null;
+            GamePid = -1;
+            GameName = "";
+            StartedAt = DateTime.MinValue;
+            needPower = needTimer = false;
+        }
+
+        internal static bool SaveRequired(Transaction tx)
+        {
+            if (tx == null || tx.JournalWriteFailed) return false;
+            if (BoostJournal.Save(tx)) return true;
+            tx.JournalWriteFailed = true;
+            return false;
         }
 
         // =================================================================
@@ -977,6 +1058,18 @@ namespace FrameForge.Sys
             new string[] { GameConfigStore, "GameDVR_DXGIHonorFSEWindowsCompatible", "1" },
             new string[] { GameDvrKey, "AppCaptureEnabled", "0" }
         };
+
+        internal static bool JournalDvrExpected(string path, string name, out int value)
+        {
+            value = 0;
+            for (int i = 0; i < DvrSpecs.Length; i++)
+            {
+                if (!string.Equals(path, DvrSpecs[i][0], StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(name, DvrSpecs[i][1], StringComparison.OrdinalIgnoreCase)) continue;
+                return int.TryParse(DvrSpecs[i][2], NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
+            }
+            return false;
+        }
 
         /// <summary>阶段一：把 9 类改动的 old 值全部捕获成 PENDING action，尚未改动系统。</summary>
         private void BuildPreparedActions(Transaction tx, BoostPlan plan, int pid, string name,
@@ -1013,7 +1106,6 @@ namespace FrameForge.Sys
                 if (wanted == 0) wanted = CpuTopology.AllMask();
                 BoostJournal.NewAction(tx, ActionKind.AFFINITY_MASK, guard, HexStr(PeekAffinity(pid)), HexStr(wanted));
             }
-            if (plan.Irq) CaptureIrqActions(tx, plan.Cores);
 
             if (plan.PowerPlan)
             {
@@ -1091,7 +1183,7 @@ namespace FrameForge.Sys
                     a.Note = note ?? "";
                 }
             }
-            BoostJournal.Save(tx);
+            SaveRequired(tx);
         }
 
         private static ProcessTelemetry MakeTelemetry(int pid, string name, BoostPlan plan)
@@ -1113,81 +1205,6 @@ namespace FrameForge.Sys
         }
 
         /// <summary>硬亲和管理者把别人的进程挪走后，把它们的原掩码补记进同一事务。</summary>
-        private void AppendMovedAffinityActions(Transaction tx, int pid, string name, int sid)
-        {
-            AffinitySnapshot snap = affinity.Snapshot();
-            if (snap == null || snap.Moved == null) return;
-            for (int i = 0; i < snap.Moved.Count; i++)
-            {
-                MaskSnapshot m = snap.Moved[i];
-                ProcessGuard g = BoostJournal.MakeGuard(m.Pid, m.Name, -1);
-                JournalAction a = BoostJournal.NewAction(tx, ActionKind.AFFINITY_MASK, g,
-                    HexStr(m.Mask), HexStr(m.Mask & ~snap.GameMask));
-                a.Status = ActionStatus.APPLIED_CONFIRMED;
-                a.AppliedUtc = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
-            }
-        }
-
-        /// <summary>IRQ 原值在改动前从 HKLM 读取；只记录真正写入的设备。</summary>
-        private static void CaptureIrqActions(Transaction tx, int cores)
-        {
-            if (!IsAdmin) return;
-            int used;
-            long game = CpuTopology.GameMask(cores, out used);
-            long avoid = CpuTopology.AllMask() & ~game;
-            if (avoid == 0) return;
-            byte[] newBytes = MaskBytes(avoid);
-            IrqDevice[] devs = InterruptEngine.Enumerate();
-            for (int i = 0; i < devs.Length; i++)
-            {
-                string path = IrqEnumRoot + "\\" + devs[i].Key + IrqPolicyRel;
-                bool existed = false;
-                bool hadPolicy = false, hadMask = false;
-                int policy = -1;
-                byte[] oldMask = new byte[0];
-                try
-                {
-                    using (RegistryKey k = Registry.LocalMachine.OpenSubKey(path))
-                    {
-                        existed = k != null;
-                        if (k != null)
-                        {
-                            object pv = k.GetValue("DevicePolicy", null);
-                            if (pv != null)
-                            {
-                                hadPolicy = true;
-                                policy = Convert.ToInt32(pv, CultureInfo.InvariantCulture);
-                            }
-                            object mv = k.GetValue("AssignmentSetOverride", null);
-                            if (mv is byte[])
-                            {
-                                hadMask = true;
-                                oldMask = (byte[])mv;
-                            }
-                        }
-                    }
-                }
-                catch (Exception ex) { Log.Write("boost irq peek: " + ex.Message); }
-
-                JournalAction a = BoostJournal.NewAction(tx, ActionKind.IRQ_AFFINITY, new ProcessGuard(),
-                    BoostJournal.Base64(oldMask), BoostJournal.Base64(newBytes));
-                a.Path = path;
-                a.Name = BoostJournal.EncodeIrqMeta(policy, hadPolicy, hadMask);
-                a.Existed = existed;
-                a.CreatedKey = !existed;
-                a.Owner = OwnerKind.ONE_SHOT;
-            }
-        }
-
-        private static byte[] MaskBytes(long mask)
-        {
-            int n = Environment.Is64BitOperatingSystem ? 8 : 4;
-            byte[] b = new byte[n];
-            ulong u = (ulong)mask;
-            for (int i = 0; i < n; i++) b[i] = (byte)(u >> (i * 8));
-            return b;
-        }
-
         private static uint PeekPriority(int pid)
         {
             IntPtr h = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
@@ -1226,8 +1243,8 @@ namespace FrameForge.Sys
             return value.ToString("X", CultureInfo.InvariantCulture);
         }
 
-        /// <summary>看门狗跟随父进程；意外退出后，下一次加速可以重新拉起。</summary>
-        public static void EnsureWatchdog()
+        /// <summary>Start and confirm the watcher has acquired the exact parent's process handle.</summary>
+        public static bool EnsureWatchdog()
         {
             lock (WatchdogLock)
             {
@@ -1235,40 +1252,49 @@ namespace FrameForge.Sys
                 {
                     if (watchdogProcess != null)
                     {
-                        if (!watchdogProcess.HasExited) return;
+                        if (watchdogReady && !watchdogProcess.HasExited) return true;
                         watchdogProcess.Dispose();
                         watchdogProcess = null;
                     }
-                    string exe = Process.GetCurrentProcess().MainModule.FileName;
-                    // P1-5：把父进程启动时刻一并交给看门狗，用于识别 PID 复用。
-                    long startTicks = 0;
-                    try { startTicks = Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks; }
-                    catch { startTicks = 0; }
-                    string args = "--watchdog " + Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture)
-                        + " " + startTicks.ToString(CultureInfo.InvariantCulture);
-                    var psi = new ProcessStartInfo(exe, args);
-                    psi.UseShellExecute = false;
-                    psi.CreateNoWindow = true;
-                    psi.WindowStyle = ProcessWindowStyle.Hidden;
-                    watchdogProcess = Process.Start(psi);
-                    if (watchdogProcess != null) Log.Write("watchdog started pid=" + watchdogProcess.Id);
+                    watchdogReady = false;
+                    string exe;
+                    long start;
+                    int pid;
+                    using (Process self = Process.GetCurrentProcess())
+                    {
+                        exe = self.MainModule.FileName;
+                        start = self.StartTime.ToUniversalTime().Ticks;
+                        pid = self.Id;
+                    }
+                    string token = Guid.NewGuid().ToString("N");
+                    bool created;
+                    using (var signal = new EventWaitHandle(false, EventResetMode.ManualReset,
+                        WatchdogEventPrefix + token, out created))
+                    {
+                        if (!created) return false;
+                        string args = "--watchdog " + pid.ToString(CultureInfo.InvariantCulture) + " "
+                            + start.ToString(CultureInfo.InvariantCulture) + " " + token;
+                        var psi = new ProcessStartInfo(exe, args);
+                        psi.UseShellExecute = false;
+                        psi.CreateNoWindow = true;
+                        psi.WindowStyle = ProcessWindowStyle.Hidden;
+                        watchdogProcess = Process.Start(psi);
+                        watchdogReady = watchdogProcess != null && signal.WaitOne(3000) && !watchdogProcess.HasExited;
+                    }
+                    if (!watchdogReady) Log.Warn("boost watchdog not ready; system changes skipped");
+                    return watchdogReady;
                 }
                 catch (Exception ex)
                 {
-                    watchdogProcess = null;
-                    Log.Write("watchdog start: " + ex.Message);
+                    Log.Warn("watchdog start: " + ex.Message);
+                    watchdogReady = false;
+                    return false;
                 }
             }
         }
 
-        private static void StartWatchdog()
-        {
-            EnsureWatchdog();
-        }
-
         // Reconcile 及 selftest 用的内部入口（不改动原有私有方法语义）。
         internal static int MainThreadIdFor(int pid) { return MainThreadId(pid); }
-        internal static bool SetIdealFor(int tid, int cpu) { return SetIdeal(tid, cpu); }
 
         /// <summary>
         /// 调整游戏进程优先级。带反作弊的游戏经常直接拒绝这类请求,所以这里把
@@ -1326,35 +1352,54 @@ namespace FrameForge.Sys
             return "boost.prio." + level;
         }
 
-        private static void NotePriorityAttempt(Transaction tx, int pid, uint cls)
+        private static bool NotePriorityAttempt(Transaction tx, int pid, uint cls, uint before, IntPtr handle)
         {
-            if (tx == null) return;
+            if (tx == null || before == 0) return false;
             for (int i = tx.Actions.Count - 1; i >= 0; i--)
             {
                 JournalAction a = tx.Actions[i];
                 if (a.Kind != ActionKind.PRIORITY_CLASS || a.Target == null || a.Target.Pid != pid) continue;
+                if (!BoostNativeState.MatchesHandle(handle, a.Target)) return false;
+                if (!a.Attempted) a.Old = before.ToString(CultureInfo.InvariantCulture);
                 a.New = cls.ToString(CultureInfo.InvariantCulture);
                 a.NewClass = (int)cls;
                 a.Status = ActionStatus.PENDING;
-                BoostJournal.Save(tx);
-                return;
+                a.Attempted = true;
+                return SaveRequired(tx);
             }
+            return false;
         }
 
-        private static void NoteIdealAttempt(Transaction tx, int pid, int tid, int cpu)
+        private bool TryChangeThread(Transaction tx, int pid, int tid, int cpu)
         {
-            if (tx == null) return;
-            for (int i = tx.Actions.Count - 1; i >= 0; i--)
+            if (tx == null || tx.JournalWriteFailed || cpu < 0 || cpu >= 64 || currentTx != tx) return false;
+            var guard = BoostJournal.MakeGuard(pid, GameName, -1);
+            if (guard.StartTime <= 0) return false;
+            IntPtr thread = Native.OpenThread(Native.THREAD_QUERY_LIMITED_INFORMATION | Native.THREAD_SET_INFORMATION, false, tid);
+            if (thread == IntPtr.Zero) return false;
+            try
             {
-                JournalAction a = tx.Actions[i];
-                if (a.Kind != ActionKind.IDEAL_CPU || a.Target == null || a.Target.Pid != pid) continue;
-                a.Target.Tid = tid;
-                a.New = cpu.ToString(CultureInfo.InvariantCulture);
-                a.NewClass = cpu;
-                a.Status = ActionStatus.PENDING;
-                BoostJournal.Save(tx);
-                return;
+                BoostNativeState.ProcessorNumber current;
+                long threadStart;
+                if (BoostNativeState.GetProcessIdOfThread(thread) != pid
+                    || !BoostNativeState.TryGetCpu(thread, out current, out threadStart) || current.Group != 0) return false;
+                using (Process process = Process.GetProcessById(pid))
+                    if (process.StartTime.Ticks != guard.StartTime || process.HasExited) return false;
+                if (current.Number == cpu) return true;
+                guard.Tid = tid;
+                guard.ThreadStart = threadStart;
+                var next = current;
+                next.Number = (byte)cpu;
+                JournalAction action = BoostJournal.NewAction(tx, ActionKind.THREAD_CPU, guard,
+                    BoostNativeState.EncodeProcessor(current), BoostNativeState.EncodeProcessor(next));
+                action.Attempted = true;
+                if (!SaveRequired(tx)) return false;
+                bool applied = BoostNativeState.SetThreadIdealProcessorEx(thread, ref next, IntPtr.Zero);
+                action.Status = applied ? ActionStatus.APPLIED_CONFIRMED : ActionStatus.FAILED;
+                return applied;
             }
+            catch (Exception ex) { Log.Write("boost thread CPU: " + ex.Message); return false; }
+            finally { Native.CloseHandle(thread); }
         }
 
         private bool TrySetPriority(int pid, int level, Transaction tx, out bool denied)
@@ -1373,7 +1418,7 @@ namespace FrameForge.Sys
                 }
 
                 uint before = Native.GetPriorityClass(h);
-                NotePriorityAttempt(tx, pid, cls);
+                if (!NotePriorityAttempt(tx, pid, cls, before, h)) return false;
                 if (!Native.SetPriorityClass(h, cls))
                 {
                     denied = Marshal.GetLastWin32Error() == 5;
@@ -1402,13 +1447,9 @@ namespace FrameForge.Sys
         /// </summary>
         private int ApplyIdealCpu(int pid, int cores, Transaction tx)
         {
-            int ideal = IdealProcessor(cores);
-            int ok = 0;
-            // FF-026：所有线程不再一起塞到同一颗核上，而是按可用核轮流分配，
-            // 主线程仍优先落到 IdealProcessor 挑出的那颗。
             int[] cpus = TargetCpus(cores);
-            int turn = 0;
-            ProcessGuard processGuard = BoostJournal.MakeGuard(pid, GameName, -1);
+            int ideal = IdealProcessor(cores);
+            int turn = 0, applied = 0;
             IntPtr snap = Native.CreateToolhelp32Snapshot(Native.TH32CS_SNAPTHREAD, 0);
             if (snap == IntPtr.Zero || snap == new IntPtr(-1)) return 0;
             try
@@ -1418,57 +1459,18 @@ namespace FrameForge.Sys
                 if (!Native.Thread32First(snap, ref e)) return 0;
                 do
                 {
+                    if (tx.JournalWriteFailed) break;
                     if (e.th32OwnerProcessID != (uint)pid) continue;
-                    int tid = (int)e.th32ThreadID;
                     int cpu = cpus.Length == 0 ? ideal : cpus[turn++ % cpus.Length];
-                    IntPtr th = Native.OpenThread(Native.THREAD_SET_INFORMATION, false, tid);
-                    if (th == IntPtr.Zero) continue;
-                    JournalAction action = null;
-                    try
-                    {
-                        var guard = new ProcessGuard();
-                        guard.Pid = processGuard.Pid;
-                        guard.Name = processGuard.Name;
-                        guard.SessionId = processGuard.SessionId;
-                        guard.StartTime = processGuard.StartTime;
-                        guard.Tid = tid;
-                        action = BoostJournal.NewAction(tx, ActionKind.IDEAL_CPU, guard,
-                            Native.MAXIMUM_PROCESSORS.ToString(CultureInfo.InvariantCulture),
-                            cpu.ToString(CultureInfo.InvariantCulture));
-                        action.NewClass = cpu;
-                        // FF-026：只在循环结束后统一落盘一次，不再每个线程写一遍 journal。
-                        uint previous = Native.SetThreadIdealProcessor(th, (uint)cpu);
-                        if (previous != 0xFFFFFFFF)
-                        {
-                            ok++;
-                            action.Old = previous.ToString(CultureInfo.InvariantCulture);
-                            action.Status = ActionStatus.APPLIED_CONFIRMED;
-                            action.AppliedUtc = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
-                            action.VerifiedUtc = action.AppliedUtc;
-                        }
-                        else
-                        {
-                            action.Status = ActionStatus.FAILED;
-                            action.Note = "ideal-refused";
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        if (action != null) { action.Status = ActionStatus.FAILED; action.Note = ex.Message; }
-                    }
-                    finally { Native.CloseHandle(th); }
+                    if (TryChangeThread(tx, pid, (int)e.th32ThreadID, cpu)) applied++;
                 }
                 while (Native.Thread32Next(snap, ref e));
             }
-            finally
-            {
-                Native.CloseHandle(snap);
-                BoostJournal.Save(tx);
-            }
-            return ok;
+            finally { Native.CloseHandle(snap); }
+            if (!tx.JournalWriteFailed) SaveRequired(tx);
+            return applied;
         }
 
-        /// <summary>挑一颗性能核作为理想处理器;启用核心独占时优先用游戏自己的核。</summary>
         private static int IdealProcessor(int cores)
         {
             CpuCore[] all = CpuTopology.Cores();
@@ -1534,40 +1536,42 @@ namespace FrameForge.Sys
             int pid = GamePid;
             int cores = steerCores;
             Transaction tx = currentTx;
-            CorePolicy policy = CoreConfig.Policy();
+            CorePolicy policy = runtimeCorePolicy ?? CoreConfig.Policy();
             ICoreScheduler scheduler = coreScheduler;
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
                 {
-                    if (!Active || currentTx != tx) return;
-                    // P1：非 Auto 策略把再平衡决策交给策略层；返回 null 表示滞后不迁移。
-                    if (policy == CorePolicy.Auto)
+                    lock (lifecycleGate)
                     {
-                        SteerOnce(pid, cores, policy, tx);
-                    }
-                    else
-                    {
-                        CpuTopologySnapshot topo = CpuTopology.Snapshot();
-                        ProcessTelemetry tel = MakeTelemetry(pid, GameName, null);
-                        CorePlan current = new CorePlan();
-                        current.Policy = policy;
-                        current.Cores = cores;
-                        current.IdealCpu = SteerCpu;
-                        current.Reason = "rebalance";
-                        CorePlan next = scheduler.Rebalance(topo, tel, current);
-                        if (next != null && next.IdealCpu >= 0 && Active && currentTx == tx)
+                        if (!Active || currentTx != tx || tx == null || !EnsureWatchdog()) return;
+                        // P1：非 Auto 策略把再平衡决策交给策略层；返回 null 表示滞后不迁移。
+                        if (policy == CorePolicy.Auto)
                         {
-                            int tid = MainThreadIdFor(pid);
-                            if (tid > 0)
+                            SteerOnce(pid, cores, policy, tx);
+                        }
+                        else
+                        {
+                            CpuTopologySnapshot topo = CpuTopology.Snapshot();
+                            ProcessTelemetry tel = MakeTelemetry(pid, GameName, null);
+                            CorePlan current = new CorePlan();
+                            current.Policy = policy;
+                            current.Cores = cores;
+                            current.IdealCpu = SteerCpu;
+                            current.Reason = "rebalance";
+                            CorePlan next = scheduler.Rebalance(topo, tel, current);
+                            if (next != null && next.IdealCpu >= 0 && Active && currentTx == tx)
                             {
-                                NoteIdealAttempt(tx, pid, tid, next.IdealCpu);
-                                if (Active && currentTx == tx && SetIdealFor(tid, next.IdealCpu))
+                                int tid = MainThreadIdFor(pid);
+                                if (tid > 0)
                                 {
-                                    SteerCpu = next.IdealCpu;
-                                    IdealApplied = true;
-                                    scheduler.MarkIdealApplied(policy, next.IdealCpu);
-                                    Log.Write("boost steer rebalance pid=" + pid + " cpu=" + next.IdealCpu);
+                                    if (Active && currentTx == tx && TryChangeThread(tx, pid, tid, next.IdealCpu))
+                                    {
+                                        SteerCpu = next.IdealCpu;
+                                        IdealApplied = true;
+                                        scheduler.MarkIdealApplied(policy, next.IdealCpu);
+                                        Log.Write("boost steer rebalance pid=" + pid + " cpu=" + next.IdealCpu);
+                                    }
                                 }
                             }
                         }
@@ -1614,7 +1618,8 @@ namespace FrameForge.Sys
             // P0-B：>64 核或采样失败时返回 -1（跳过），不再退化成 CPU 0。
             if (cpus.Length == 0 || cpus[0] < 0) return -1;
             // 若在 220ms 采样期间用户已还原加速，绝不回写幽灵日志或改线程理想核。
-            if (expectedTx != null && (!Active || currentTx != expectedTx)) return -1;
+            if (expectedTx == null || currentTx != expectedTx
+                || (!Active && expectedTx.State != TxState.APPLYING)) return -1;
             if (hotTids.Length == 0)
             {
                 int fallbackTid = MainThreadId(pid);
@@ -1622,17 +1627,12 @@ namespace FrameForge.Sys
                 hotTids = new int[] { fallbackTid };
             }
 
-            NoteIdealAttempt(expectedTx, pid, hotTids[0], cpus[0]);
             int steered = 0;
-            steeredTids.Clear();
             int pairCount = Math.Min(hotTids.Length, cpus.Length);
             for (int i = 0; i < pairCount; i++)
             {
-                if (SetIdeal(hotTids[i], cpus[i]))
-                {
-                    steered++;
-                    steeredTids.Add(hotTids[i]);
-                }
+                if (expectedTx.JournalWriteFailed) break;
+                if (TryChangeThread(expectedTx, pid, hotTids[i], cpus[i])) steered++;
             }
             if (steered == 0) return -1;
 
@@ -1850,17 +1850,7 @@ namespace FrameForge.Sys
             return main;
         }
 
-        /// <summary>设置理想处理器;MAXIMUM_PROCESSORS 表示「交给调度器自己挑」。</summary>
-        private static bool SetIdeal(int tid, int cpu)
-        {
-            IntPtr th = Native.OpenThread(Native.THREAD_SET_INFORMATION, false, tid);
-            if (th == IntPtr.Zero) return false;
-            try { return Native.SetThreadIdealProcessor(th, (uint)cpu) != 0xFFFFFFFF; }
-            catch { return false; }
-            finally { Native.CloseHandle(th); }
-        }
-
-        private bool ApplyPowerPlan()
+        private bool ApplyPowerPlan(Transaction tx)
         {
             try
             {
@@ -1868,27 +1858,27 @@ namespace FrameForge.Sys
                 if (cur.Length == 0) return false;
                 // FF-011：删除「已经是高性能就直接返回」的捷径。那一刻的高性能可能由
                 // 实时加速持有，直接返回会让一键加速不占引用，实时加速一停就把方案拨回去。
-                string captured = cur;
+                string captured = "";
                 AcquireResult ar = SystemResourceArbiter.Instance.Acquire(this, ResourceKind.PowerScheme,
-                    delegate { return captured; },
-                    delegate { return SetScheme(SchemeHigh); });
+                    delegate { return captured = ActiveSchemeGuid(); },
+                    delegate
+                    {
+                        if (!StagePower(tx, captured)) return false;
+                        return SetScheme(SchemeHigh);
+                    });
                 if (!ar.Ok)
                 {
-                    // Win11 Modern Standby 笔记本/掌机往往只有平衡方案而无传统高性能方案，
-                    // 此时回退到 Power Overlay Scheme (Best Performance)。
-                    Guid origOverlay;
-                    if (Native.PowerGetEffectiveOverlayScheme(out origOverlay) == 0)
-                    {
-                        Guid highOverlay = new Guid(OverlayHigh);
-                        if (Native.PowerSetActiveOverlayScheme(highOverlay) == 0)
-                        {
-                            prevOverlayGuid = origOverlay;
-                            overlayApplied = true;
-                            Log.Write("boost power: SchemeHigh unavailable, applied overlay BestPerformance");
-                            return true;
-                        }
-                    }
-                    return false;
+                    if (tx.JournalWriteFailed) return false;
+                    Guid original;
+                    if (Native.PowerGetEffectiveOverlayScheme(out original) != 0) return false;
+                    Guid high = new Guid(OverlayHigh);
+                    if (original == high) return true;
+                    BoostJournal.NewAction(tx, ActionKind.POWER_OVERLAY, null,
+                        original.ToString("D"), high.ToString("D")).Attempted = true;
+                    if (!SaveRequired(tx)) return false;
+                    bool applied = Native.PowerSetActiveOverlayScheme(high) == 0;
+                    Confirm(tx, ActionKind.POWER_OVERLAY, applied, applied ? "" : "power-mode-refused", "");
+                    return applied;
                 }
                 // SHARED 同样持有一个引用，停止时必须对称 Release。
                 powerAcquired = true;
@@ -1909,6 +1899,21 @@ namespace FrameForge.Sys
                 return true;
             }
             catch (Exception ex) { Log.Write("boost power: " + ex.Message); return false; }
+        }
+
+        internal static bool StagePower(Transaction tx, string original)
+        {
+            Guid guid;
+            if (!Guid.TryParse(original, out guid)) return false;
+            for (int i = 0; i < tx.Actions.Count; i++)
+            {
+                JournalAction entry = tx.Actions[i];
+                if (entry.Kind != ActionKind.POWER_SCHEME) continue;
+                entry.Old = original;
+                entry.Attempted = true;
+                return SaveRequired(tx);
+            }
+            return false;
         }
 
         internal static void DisableSelfTimerThrottling()
@@ -1966,32 +1971,11 @@ namespace FrameForge.Sys
             }
         }
 
-        internal static bool SetProcessEcoQoS(IntPtr hProcess, bool enable)
-        {
-            try
-            {
-                var state = new Native.PROCESS_POWER_THROTTLING_STATE();
-                state.Version = Native.PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-                if (enable)
-                {
-                    state.ControlMask = Native.PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-                    state.StateMask = Native.PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-                }
-                else
-                {
-                    state.ControlMask = 0;
-                    state.StateMask = 0;
-                }
-                return Native.SetProcessInformation(hProcess, Native.ProcessPowerThrottling,
-                    ref state, Marshal.SizeOf(typeof(Native.PROCESS_POWER_THROTTLING_STATE)));
-            }
-            catch { return false; }
-        }
-
         private bool ApplyTimer()
         {
             try
             {
+                if (currentTx == null || !BoostJournal.StageTimer(currentTx)) return false;
                 // §A2/A3：timer 引用计数收敛到仲裁者，Begin/End 严格配对。
                 AcquireResult ar = SystemResourceArbiter.Instance.Acquire(this, ResourceKind.TimerResolution,
                     delegate { return "1"; },
@@ -2005,18 +1989,37 @@ namespace FrameForge.Sys
             return false;
         }
 
-        private bool ApplyDvr()
+        private bool ApplyDvr(Transaction tx)
         {
-            try
+            bool any = false;
+            for (int i = 0; i < tx.Actions.Count && !tx.JournalWriteFailed; i++)
             {
-                SetDword(GameConfigStore, "GameDVR_Enabled", 0);
-                SetDword(GameConfigStore, "GameDVR_FSEBehaviorMode", 2);
-                SetDword(GameConfigStore, "GameDVR_HonorUserFSEBehaviorMode", 1);
-                SetDword(GameConfigStore, "GameDVR_DXGIHonorFSEWindowsCompatible", 1);
-                SetDword(GameDvrKey, "AppCaptureEnabled", 0);
-                return true;
+                JournalAction action = tx.Actions[i];
+                if (action.Kind != ActionKind.REG_DWORD) continue;
+                try
+                {
+                    int value;
+                    if (!JournalDvrExpected(action.Path, action.Name, out value)) continue;
+                    using (RegistryKey existing = Registry.CurrentUser.OpenSubKey(action.Path, false))
+                    {
+                        object before = existing == null ? null : existing.GetValue(action.Name, null);
+                        if (before != null && (!(before is int) || existing.GetValueKind(action.Name) != RegistryValueKind.DWord))
+                            continue;
+                        action.Existed = before != null;
+                        action.Old = BoostJournal.Base64Int(before == null ? 0 : (int)before);
+                    }
+                    action.Attempted = true;
+                    if (!SaveRequired(tx)) break;
+                    using (RegistryKey key = Registry.CurrentUser.CreateSubKey(action.Path))
+                    {
+                        if (key == null) continue;
+                        key.SetValue(action.Name, value, RegistryValueKind.DWord);
+                        any = true;
+                    }
+                }
+                catch (Exception ex) { Log.Write("boost dvr: " + ex.Message); }
             }
-            catch (Exception ex) { Log.Write("boost dvr: " + ex.Message); return false; }
+            return any;
         }
 
         private int SuspendBackground(int gamePid)
@@ -2032,7 +2035,7 @@ namespace FrameForge.Sys
             for (int i = 0; i < list.Length; i++)
             {
                 BackgroundProc b = list[i];
-                IntPtr h = Native.OpenProcess(Native.PROCESS_SUSPEND_RESUME, false, b.Pid);
+                IntPtr h = Native.OpenProcess(Native.PROCESS_SUSPEND_RESUME | Native.PROCESS_QUERY_LIMITED_INFORMATION, false, b.Pid);
                 if (h == IntPtr.Zero)
                 {
                     MarkSuspend(tx, b.Pid, false, "open-failed");
@@ -2040,6 +2043,7 @@ namespace FrameForge.Sys
                 }
                 try
                 {
+                    if (!StageSuspend(tx, b.Pid, h)) continue;
                     if (Native.NtSuspendProcess(h) == 0)
                     {
                         suspended.Add(new Suspended { Pid = b.Pid, Name = b.Name, WorkingSet = b.WorkingSet });
@@ -2052,6 +2056,19 @@ namespace FrameForge.Sys
                 finally { Native.CloseHandle(h); }
             }
             return done;
+        }
+
+        private static bool StageSuspend(Transaction tx, int pid, IntPtr handle)
+        {
+            if (tx == null || tx.JournalWriteFailed) return false;
+            foreach (JournalAction a in tx.Actions)
+            {
+                if (a.Kind != ActionKind.SUSPEND_PROCESS || a.Target == null || a.Target.Pid != pid) continue;
+                if (!BoostNativeState.MatchesHandle(handle, a.Target)) return false;
+                a.Attempted = true;
+                return SaveRequired(tx);
+            }
+            return false;
         }
 
         private static void MarkSuspend(Transaction tx, int pid, bool ok, string note)
@@ -2075,7 +2092,7 @@ namespace FrameForge.Sys
                     a.Note = note ?? "";
                 }
             }
-            BoostJournal.Save(tx);
+            SaveRequired(tx);
         }
 
         // =================================================================
@@ -2084,32 +2101,23 @@ namespace FrameForge.Sys
 
         public void Restore()
         {
+            lock (lifecycleGate) RestoreCore();
+        }
+
+        private void RestoreCore()
+        {
             if (!Active) return;
-            Transaction tx = BoostJournal.Load();
-            if (tx == null) tx = currentTx;
+            Transaction tx = currentTx;
 
             // 同进程快速路径：先把内存态原值拨回去；随后统一走 Reconcile 做一致性复核
             // 并复用它的"未决项为 0 才清日志"判定（消除内存版/磁盘版两套 Restore 分叉）。
             bool clean = true;
             bool timerEnded = false;
-            try { irq.Restore(); }
-            catch (Exception ex) { clean = false; Log.Write("boost restore irq: " + ex.Message); }
-            try { affinity.Restore(); clean &= coreSchedulerRestored(); }
-            catch (Exception ex) { clean = false; Log.Write("boost restore affinity: " + ex.Message); }
+            // Journal guards and compare-before-write are also used on normal shutdown.
+            irq.Forget();
+            affinity.Forget();
+            coreScheduler.Forget();
 
-            for (int i = suspended.Count - 1; i >= 0; i--)
-            {
-                Suspended s = suspended[i];
-                IntPtr h = IntPtr.Zero;
-                try
-                {
-                    h = Native.OpenProcess(Native.PROCESS_SUSPEND_RESUME, false, s.Pid);
-                    if (h != IntPtr.Zero && string.Equals(Native.ProcessName(s.Pid), s.Name, StringComparison.OrdinalIgnoreCase))
-                        Native.NtResumeProcess(h);
-                }
-                catch { }
-                finally { if (h != IntPtr.Zero) Native.CloseHandle(h); }
-            }
             suspended.Clear();
 
             if (timerAcquired)
@@ -2132,8 +2140,6 @@ namespace FrameForge.Sys
                 BoostJournal.Save(tx);
             }
 
-            if (!RestoreRegistry()) clean = false;
-
             if (powerAcquired)
             {
                 SystemResourceArbiter.Instance.Release(this, ResourceKind.PowerScheme,
@@ -2155,42 +2161,11 @@ namespace FrameForge.Sys
                 catch (Exception ex) { clean = false; Log.Write("boost restore power plan: " + ex.Message); }
                 prevScheme = "";
             }
-            if (overlayApplied)
-            {
-                try { Native.PowerSetActiveOverlayScheme(prevOverlayGuid); }
-                catch (Exception ex) { clean = false; Log.Write("boost restore overlay: " + ex.Message); }
-                overlayApplied = false;
-                prevOverlayGuid = Guid.Empty;
-            }
+            // DVR and Windows power mode use the journal's compare-before-restore path.
 
-            RestoreTamed();
+            // Restore guarded priority and thread state exactly once via the transaction.
+            prevPriority = 0;
 
-            if (prevPriority != 0 && GamePid > 0)
-            {
-                IntPtr h = IntPtr.Zero;
-                try
-                {
-                    // PID 复用防护：名字不一致绝不写回旧档位。
-                    if (string.Equals(Native.ProcessName(GamePid), GameName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        h = Native.OpenProcess(Native.PROCESS_SET_INFORMATION, false, GamePid);
-                        if (h != IntPtr.Zero) Native.SetPriorityClass(h, prevPriority);
-                    }
-                }
-                catch (Exception ex) { Log.Write("boost restore priority: " + ex.Message); }
-                finally { if (h != IntPtr.Zero) Native.CloseHandle(h); }
-                prevPriority = 0;
-            }
-
-            // 软引导只是调度提示,进程退出就没了;还原时主动把已引导线程与主线程指回「任意核心」。
-            for (int i = 0; i < steeredTids.Count; i++)
-                SetIdeal(steeredTids[i], (int)Native.MAXIMUM_PROCESSORS);
-            steeredTids.Clear();
-            if (GamePid > 0)
-            {
-                int tid = MainThreadId(GamePid);
-                if (tid > 0) SetIdeal(tid, (int)Native.MAXIMUM_PROCESSORS);
-            }
             lastSteer = DateTime.MinValue;
             SteerCpu = -1;
             // 不在这里强清 steerBusy：若后台软引导线程仍在运行，由其 finally 释放，防止并发重入。
@@ -2225,12 +2200,7 @@ namespace FrameForge.Sys
             if (!clean) Log.Write("boost restore incomplete (pid=" + restoredPid + " " + restoredName + ")");
             Log.Write(clean ? "boost restore" : "boost restore (incomplete)");
             currentTx = null;
-        }
-
-        private bool coreSchedulerRestored()
-        {
-            try { coreScheduler.Restore(); return true; }
-            catch (Exception ex) { Log.Write("boost restore core scheduler: " + ex.Message); return false; }
+            runtimeCorePolicy = null;
         }
 
         /// <summary>
@@ -2305,6 +2275,7 @@ namespace FrameForge.Sys
             public string Name;
             public bool Exists;
             public object Value;
+            public int Written;
         }
 
         private void SetDword(string path, string name, int value)
@@ -2313,7 +2284,7 @@ namespace FrameForge.Sys
             {
                 if (k == null) return;
                 object old = k.GetValue(name, null);
-                regSaved.Add(new RegSaved { Path = path, Name = name, Exists = old != null, Value = old });
+                regSaved.Add(new RegSaved { Path = path, Name = name, Exists = old != null, Value = old, Written = value });
                 k.SetValue(name, value, RegistryValueKind.DWord);
             }
         }
@@ -2326,10 +2297,15 @@ namespace FrameForge.Sys
                 RegSaved s = regSaved[i];
                 try
                 {
-                    using (RegistryKey k = Registry.CurrentUser.CreateSubKey(s.Path))
+                    using (RegistryKey k = Registry.CurrentUser.OpenSubKey(s.Path, true))
                     {
                         if (k == null) continue;
-                        if (s.Exists) k.SetValue(s.Name, s.Value);
+                        object current = k.GetValue(s.Name, null);
+                        RegistryValueKind? kind = current == null ? (RegistryValueKind?)null : k.GetValueKind(s.Name);
+                        if (s.Exists && !(s.Value is int)) continue;
+                        if (BoostJournal.CompareDvr(current, kind, s.Exists, s.Exists ? (int)s.Value : 0,
+                            s.Written) != BoostJournal.RestoreDecision.Restore) continue;
+                        if (s.Exists) k.SetValue(s.Name, s.Value, RegistryValueKind.DWord);
                         else k.DeleteValue(s.Name, false);
                     }
                 }
@@ -2449,19 +2425,23 @@ namespace FrameForge.Sys
                     if (delta < thresholdTicks) continue;
 
                     string name = p.ProcessName;
-                    long startTicks = 0;
-                    try { startTicks = p.StartTime.Ticks; } catch { }
-
                     IntPtr h = Native.OpenProcess(Native.PROCESS_SET_INFORMATION | Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
                     if (h == IntPtr.Zero) continue;
                     try
                     {
+                        Transaction tx = currentTx;
+                        if (tx == null || tx.JournalWriteFailed) continue;
+                        ProcessGuard guard = BoostJournal.MakeGuard(pid, name, p.SessionId);
+                        if (!BoostNativeState.MatchesHandle(h, guard)) continue;
                         uint curPrio = Native.GetPriorityClass(h);
-                        if (curPrio == 0) continue;
                         if (curPrio == Native.NORMAL_PRIORITY_CLASS || curPrio == Native.ABOVE_NORMAL_PRIORITY_CLASS)
-                            Native.SetPriorityClass(h, Native.BELOW_NORMAL_PRIORITY_CLASS);
-                        SetProcessEcoQoS(h, true);
-                        tamed.Add(new TamedProc { Pid = pid, Name = name, PrevPriority = curPrio, StartTime = startTicks });
+                        {
+                            BoostJournal.NewAction(tx, ActionKind.PRIORITY_CLASS, guard,
+                                curPrio.ToString(CultureInfo.InvariantCulture),
+                                Native.BELOW_NORMAL_PRIORITY_CLASS.ToString(CultureInfo.InvariantCulture)).Attempted = true;
+                            if (SaveRequired(tx)) Native.SetPriorityClass(h, Native.BELOW_NORMAL_PRIORITY_CLASS);
+                        }
+                        TryApplyEco(tx, h, guard);
                     }
                     finally { Native.CloseHandle(h); }
                 }
@@ -2470,30 +2450,22 @@ namespace FrameForge.Sys
             }
         }
 
-        private void RestoreTamed()
+        internal static bool TryApplyEco(Transaction tx, IntPtr handle, ProcessGuard guard)
         {
-            for (int i = tamed.Count - 1; i >= 0; i--)
+            if (tx == null || tx.JournalWriteFailed || !BoostNativeState.MatchesHandle(handle, guard)) return false;
+            try
             {
-                TamedProc t = tamed[i];
-                IntPtr h = IntPtr.Zero;
-                try
-                {
-                    using (Process p = Process.GetProcessById(t.Pid))
-                    {
-                        if (!string.Equals(p.ProcessName, t.Name, StringComparison.OrdinalIgnoreCase)) continue;
-                        if (t.StartTime > 0 && p.StartTime.Ticks != t.StartTime) continue;
-                    }
-                    h = Native.OpenProcess(Native.PROCESS_SET_INFORMATION | Native.PROCESS_QUERY_LIMITED_INFORMATION, false, t.Pid);
-                    if (h == IntPtr.Zero) continue;
-                    SetProcessEcoQoS(h, false);
-                    uint cur = Native.GetPriorityClass(h);
-                    if (cur == Native.BELOW_NORMAL_PRIORITY_CLASS && t.PrevPriority != 0)
-                        Native.SetPriorityClass(h, t.PrevPriority);
-                }
-                catch { }
-                finally { if (h != IntPtr.Zero) Native.CloseHandle(h); }
+                Native.PROCESS_POWER_THROTTLING_STATE old;
+                if (!BoostNativeState.TryGetEco(handle, out old)) return false;
+                Native.PROCESS_POWER_THROTTLING_STATE desired = old;
+                desired.ControlMask |= Native.PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+                desired.StateMask |= Native.PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+                string before = BoostNativeState.EncodeEco(old), after = BoostNativeState.EncodeEco(desired);
+                if (before == after) return true;
+                BoostJournal.NewAction(tx, ActionKind.ECO_QOS, guard, before, after).Attempted = true;
+                return SaveRequired(tx) && BoostNativeState.SetEco(handle, desired);
             }
-            tamed.Clear();
+            catch (Exception ex) { Log.Write("boost EcoQoS: " + ex.Message); return false; }
         }
 
         // =================================================================
@@ -2639,7 +2611,11 @@ namespace FrameForge.Sys
 
         public void Dispose()
         {
-            Restore();
+            lock (lifecycleGate)
+            {
+                disposed = true;
+                RestoreCore();
+            }
         }
 
         private class Suspended
@@ -2649,12 +2625,5 @@ namespace FrameForge.Sys
             public ulong WorkingSet;
         }
 
-        private sealed class TamedProc
-        {
-            public int Pid;
-            public string Name = "";
-            public uint PrevPriority;
-            public long StartTime;
-        }
     }
 }

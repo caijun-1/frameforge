@@ -21,13 +21,17 @@ namespace FrameForge.Sys
     public static class Rtss
     {
         private const string MapName = "RTSSSharedMemoryV2";
-        private const string Owner = "FrameForge";
-        private const int Signature = 0x52545353;   // 'RTSS'
-        private const uint FileMapAllAccess = 0xF001F;
-        // v2.0 结构:9 个 DWORD 头 + OSD 槽数组 + APP 槽数组。
-        private const int OffVersion = 4, OffOsdEntrySize = 20, OffOsdArrOffset = 24, OffOsdArrSize = 28, OffOsdFrame = 32;
-        // 单个 OSD 槽里:szOSD[256] + szOSDOwner[256];v2.7 起又在后面加了 szOSDEx[4096]。
-        private const int OffOwner = 256, OffTextEx = 512, TextCap = 4096;
+        private const uint FileMapReadWrite = 0x0006;
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MemoryRegion
+        {
+            public IntPtr BaseAddress, AllocationBase;
+            public uint AllocationProtect;
+            public UIntPtr RegionSize;
+            public uint State, Protect, Type;
+        }
+        [DllImport("kernel32.dll")]
+        private static extern UIntPtr VirtualQuery(IntPtr address, out MemoryRegion info, UIntPtr length);
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         private static extern IntPtr OpenFileMapping(uint access, bool inherit, string name);
@@ -42,8 +46,8 @@ namespace FrameForge.Sys
         // 后台线程轮询状态时会调 Running→Ensure,界面上每秒也会写 OSD,
         // 共享内存的打开/关闭/写入必须串起来,不然一边刚释放另一边还在写。
         private static readonly object osdLock = new object();
-        private static int entrySize, arrOffset, arrSize, version, slot = -1;
-        private static string lastText = "";
+        private static RtssOsdBuffer osd;
+        private static DateTime writeLogAt = DateTime.MinValue;
         private static DateTime nextTry = DateTime.MinValue;
         private static DateTime nextInstallCheck = DateTime.MinValue;
         private static string installDir;
@@ -603,96 +607,33 @@ namespace FrameForge.Sys
             }
         }
 
-        /// <summary>把一段文字写进 RTSS 的 OSD;传空串清掉自己的内容。</summary>
-        public static void Push(string text)
+        /// <summary>只有写入或确认自身槽中已有相同内容，才允许叠加层切给 RTSS。</summary>
+        public static bool TryPush(string text)
         {
-            if (text == null) text = "";
+            if (string.IsNullOrEmpty(text)) return false;
             lock (osdLock)
             {
-                if (text == lastText) return;
-                try
+                try { return ProcAlive() && EnsureLocked() && osd.Publish(text); }
+                catch (Exception ex)
                 {
-                    if (Write(text)) lastText = text;
+                    if (DateTime.UtcNow >= writeLogAt)
+                    {
+                        Log.Write("rtss: " + ex.Message);
+                        writeLogAt = DateTime.UtcNow.AddSeconds(30);
+                    }
+                    return false;
                 }
-                catch (Exception ex) { Log.Write("rtss: " + ex.Message); }
             }
         }
 
-        /// <summary>退出/关闭叠加层时把自己的 OSD 内容清空,别留在屏幕上。</summary>
+        /// <summary>只释放已映射表中的自身槽，不因清理分配新槽或打开新表。</summary>
         public static void Clear()
         {
             lock (osdLock)
             {
-                lastText = "";
-                try { WriteLocked(""); }
+                try { if (osd != null) osd.ReleaseOwned(); }
                 catch { }
             }
-        }
-
-        private static bool Write(string text)
-        {
-            lock (osdLock) return WriteLocked(text);
-        }
-
-        private static bool WriteLocked(string text)
-        {
-            if (!EnsureLocked()) return false;
-
-            int textOffset = version >= 0x00020007 ? OffTextEx : 0;
-            int room = Math.Min(TextCap, entrySize - textOffset);
-            if (room <= 1) return false;
-
-            if (text.Length > 0 && Encoding.Default.GetByteCount(text) > room - 1)
-            {
-                // 只截断到字符边界,免得半个汉字把 RTSS 的字体渲染弄乱。
-                int maxBytes = room - 1;
-                char[] chars = text.ToCharArray();
-                int lo = 0, hi = chars.Length;
-                while (lo < hi)
-                {
-                    int mid = (lo + hi + 1) / 2;
-                    if (Encoding.Default.GetByteCount(chars, 0, mid) <= maxBytes) lo = mid;
-                    else hi = mid - 1;
-                }
-                if (lo > 0 && char.IsHighSurrogate(chars[lo - 1])) lo--;
-                text = new string(chars, 0, lo);
-            }
-            byte[] bytes = Encoding.Default.GetBytes(text);
-
-            int idx = FindSlot();
-            if (idx < 0) return false;
-            IntPtr entry = (IntPtr)(view.ToInt64() + arrOffset + (long)idx * entrySize);
-
-            if (room > 0) ZeroMemory((IntPtr)(entry.ToInt64() + textOffset), (UIntPtr)(uint)room);
-            if (bytes.Length > 0)
-                Marshal.Copy(bytes, 0, (IntPtr)(entry.ToInt64() + textOffset), bytes.Length);
-            // 通知 RTSS 重画 OSD。
-            Marshal.WriteInt32((IntPtr)(view.ToInt64() + OffOsdFrame), Marshal.ReadInt32((IntPtr)(view.ToInt64() + OffOsdFrame)) + 1);
-            return true;
-        }
-
-        /// <summary>找自己的槽;没有就占一个空槽(0 号留给 RTSS 自己)。</summary>
-        private static int FindSlot()
-        {
-            if (slot >= 1 && slot < arrSize && OwnerAt(slot)) return slot;
-            slot = -1;
-            for (int i = 1; i < arrSize; i++)
-            {
-                IntPtr entry = (IntPtr)(view.ToInt64() + arrOffset + (long)i * entrySize);
-                if (Marshal.ReadByte((IntPtr)(entry.ToInt64() + OffOwner)) == 0)
-                {
-                    WriteAnsi((IntPtr)(entry.ToInt64() + OffOwner), 255, Owner);
-                    slot = i;
-                    return i;
-                }
-            }
-            return -1;
-        }
-
-        private static bool OwnerAt(int idx)
-        {
-            IntPtr p = (IntPtr)(view.ToInt64() + arrOffset + (long)idx * entrySize + OffOwner);
-            return ReadAnsi(p, 255) == Owner;
         }
 
         /// <summary>打开共享内存并读取头;RTSS 没运行/已退出时返回 false,并限速重试。</summary>
@@ -706,26 +647,20 @@ namespace FrameForge.Sys
             if (view != IntPtr.Zero)
             {
                 // RTSS 退出时会把签名改成 0xDEAD,这时视图虽然还映射着也不能再写。
-                if (Marshal.ReadInt32(view) == Signature) return true;
+                if (Marshal.ReadInt32(view) == RtssOsdBuffer.Signature) return true;
                 ReleaseLocked();
                 nextTry = DateTime.UtcNow.AddSeconds(2);
                 return false;
             }
             if (DateTime.UtcNow < nextTry) return false;
 
-            uint mapAccess = FileMapAllAccess;
-            map = OpenFileMapping(mapAccess, false, MapName);
-            if (map == IntPtr.Zero)
-            {
-                mapAccess = 0x0002;   // 降级成只拿写权限
-                map = OpenFileMapping(mapAccess, false, MapName);
-            }
+            map = OpenFileMapping(FileMapReadWrite, false, MapName);
             if (map == IntPtr.Zero)
             {
                 nextTry = DateTime.UtcNow.AddSeconds(3);
                 return false;
             }
-            view = MapViewOfFile(map, mapAccess, 0, 0, UIntPtr.Zero);
+            view = MapViewOfFile(map, FileMapReadWrite, 0, 0, UIntPtr.Zero);
             if (view == IntPtr.Zero)
             {
                 CloseHandle(map);
@@ -733,19 +668,11 @@ namespace FrameForge.Sys
                 nextTry = DateTime.UtcNow.AddSeconds(3);
                 return false;
             }
-            if (Marshal.ReadInt32(view) != Signature)
-            {
-                ReleaseLocked();
-                nextTry = DateTime.UtcNow.AddSeconds(3);
-                return false;
-            }
-
-            version = Marshal.ReadInt32((IntPtr)(view.ToInt64() + OffVersion));
-            entrySize = Marshal.ReadInt32((IntPtr)(view.ToInt64() + OffOsdEntrySize));
-            arrOffset = Marshal.ReadInt32((IntPtr)(view.ToInt64() + OffOsdArrOffset));
-            arrSize = Marshal.ReadInt32((IntPtr)(view.ToInt64() + OffOsdArrSize));
-            slot = -1;
-            if (version < 0x00020000 || entrySize < 512 || arrSize < 2 || arrOffset < 36)
+            MemoryRegion region;
+            if (VirtualQuery(view, out region, (UIntPtr)(uint)Marshal.SizeOf(typeof(MemoryRegion))) != UIntPtr.Zero
+                && region.BaseAddress == view)
+                osd = RtssOsdBuffer.Open(view, (long)region.RegionSize.ToUInt64());
+            if (osd == null)
             {
                 ReleaseLocked();
                 nextTry = DateTime.UtcNow.AddSeconds(3);
@@ -761,37 +688,11 @@ namespace FrameForge.Sys
 
         private static void ReleaseLocked()
         {
+            try { if (osd != null) osd.ReleaseOwned(); } catch { }
+            osd = null;
             if (view != IntPtr.Zero) { UnmapViewOfFile(view); view = IntPtr.Zero; }
             if (map != IntPtr.Zero) { CloseHandle(map); map = IntPtr.Zero; }
-            slot = -1;
-            // 共享内存换了新的(RTSS 重启/刚装好),旧文字就不在里面了,
-            // 不去掉这个去重缓存,Push 同样的内容会一直以为已经写过。
-            lastText = "";
         }
-
-        private static void WriteAnsi(IntPtr dst, int cap, string s)
-        {
-            if (cap < 0) return;
-            byte[] b = Encoding.Default.GetBytes(s);
-            int n = Math.Min(b.Length, cap);
-            if (cap + 1 > 0) ZeroMemory(dst, (UIntPtr)(uint)(cap + 1));
-            if (n > 0) Marshal.Copy(b, 0, dst, n);
-        }
-
-        private static string ReadAnsi(IntPtr src, int cap)
-        {
-            var sb = new StringBuilder();
-            for (int i = 0; i < cap; i++)
-            {
-                byte b = Marshal.ReadByte((IntPtr)(src.ToInt64() + i));
-                if (b == 0) break;
-                sb.Append((char)b);
-            }
-            return sb.ToString();
-        }
-
-        [DllImport("ntdll.dll", EntryPoint = "RtlZeroMemory")]
-        private static extern void ZeroMemory(IntPtr dst, UIntPtr len);
 
         /// <summary>RTSS 装在哪个目录:先看注册表,再按默认位置找。</summary>
         private static string FindInstall()
