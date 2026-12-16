@@ -117,6 +117,14 @@ namespace FrameForge.UI
 
         protected override void OnPaintBackground(PaintEventArgs e) { }
 
+        // 自绘控件的 Text 是直接画在 OnPaint 里的,基类不会因为 Text 变化自动重绘。
+        // 页面刷新时给标签换字(例如加速页的副标题)必须自己补一次 Invalidate,否则新文案要等下一次别的重绘才出现。
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            Invalidate();
+        }
+
         // 默认只铺底色:裸 Ctl 用作容器时(如页面容器)也需要有背景,否则双缓冲表面会残留黑色
         // 调用 base 以触发 Paint 事件,容器可以在自身坐标系里绘制内容
         protected override void OnPaint(PaintEventArgs e)

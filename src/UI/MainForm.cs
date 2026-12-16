@@ -762,7 +762,7 @@ namespace FrameForge.UI
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
         }
 
-        /// <summary>跨屏拖动后按新 DPI 重建界面,并按比例调整窗口尺寸。</summary>
+        /// <summary>跨屏拖动或系统缩放变化后按新 DPI 重建界面,并按比例调整窗口尺寸与位置。</summary>
         private void OnDpiChangedMsg(Message m)
         {
             int dpi = (int)((m.WParam.ToInt64() >> 16) & 0xFFFF);
@@ -772,9 +772,31 @@ namespace FrameForge.UI
 
             int cw = (int)Math.Round(ClientSize.Width * s / Ui.S);
             int ch = (int)Math.Round(ClientSize.Height * s / Ui.S);
+            // 尽量围绕原窗口中心缩放;万一原位置跨屏/贴边,再夹回当前屏幕工作区。
+            int cx = Left + Width / 2;
+            int cy = Top + Height / 2;
             Ui.S = s;
+            int nw = Math.Max(Ui.Px(1040), cw);
+            int nh = Math.Max(Ui.Px(780), ch);
             MinimumSize = new Size(Ui.Px(1040), Ui.Px(780));
-            ClientSize = new Size(Math.Max(Ui.Px(1040), cw), Math.Max(Ui.Px(780), ch));
+            // 非客户区在 WM_NCCALCSIZE 里被收成 0,窗口矩形就是客户区。
+            // 这里必须直接给 Bounds:运行中改 ClientSize 时 WinForms 会按系统边框再加 16px,
+            // 切一次缩放窗口就比按比例算出来的大一圈。
+            if (WindowState == FormWindowState.Normal)
+            {
+                Rectangle wa = Screen.FromControl(this).WorkingArea;
+                int x = cx - nw / 2;
+                int y = cy - nh / 2;
+                if (x < wa.Left) x = wa.Left;
+                if (y < wa.Top) y = wa.Top;
+                if (x + nw > wa.Right) x = wa.Right - nw;
+                if (y + nh > wa.Bottom) y = wa.Bottom - nh;
+                Bounds = new Rectangle(x, y, nw, nh);
+            }
+            else
+            {
+                ClientSize = new Size(nw, nh);
+            }
             Defer(RebuildUiCore);
         }
 

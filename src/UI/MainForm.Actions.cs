@@ -191,6 +191,9 @@ namespace FrameForge.UI
             if (IsDisposed) return;
             I18n.Lang = St.Language == "en" ? "en" : "zh";
             Theme.Set(St.Dark);
+            // 字体尺寸是 Ui.S 的函数,切 DPI 后旧字号的缓存字体必须一起清掉;
+            // 且要在重建页面之前清,否则新页面刚拿到的字体会被随后一次 ResetFonts 释放。
+            Theme.ResetFonts();
             BackColor = Theme.Bg;
             ApplyWindowFrame();
 
@@ -199,7 +202,6 @@ namespace FrameForge.UI
             // 切语言/主题时因此不会整窗空白闪一下,也省掉一次 6 页全建的开销。
             if (pages == null)
             {
-                Theme.ResetFonts();
                 BuildPages();
                 if (idx != 0) ShowPage(idx);
             }
@@ -207,7 +209,6 @@ namespace FrameForge.UI
             {
                 MarkPagesDirtyExcept(idx);
                 RebuildPage(idx);
-                Theme.ResetFonts();
                 ShowPage(idx);
             }
             LayoutAll();

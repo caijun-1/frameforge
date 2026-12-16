@@ -22,8 +22,8 @@ https://github.com/caijun-1/frameforge/releases/download/v1.7.5/FrameForge.exe.s
 File details
 ------------
 File name:  FrameForge.exe
-File size:  7760896 bytes (7579 KB)
-SHA256:     3139E21E5D4CF563AB546549E5D9A577879B9BEF90EE7C218983F17B656F099E
+File size:  7762432 bytes (7580 KB)
+SHA256:     AED92933B35E40911326A47BD12EF25AC6E6F177BE1F114A6E3D066638C70073
 
 How to verify manually
 ----------------------

@@ -6,7 +6,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/caijun-1/frameforge/releases/download/v1.7.5/FrameForge.exe",
-            "hash": "3139e21e5d4cf563ab546549e5d9a577879b9bef90ee7c218983f17b656f099e"
+            "hash": "aed92933b35e40911326a47bd12ef25ac6e6f177be1f114a6e3d066638c70073"
         }
     },
     "bin": "FrameForge.exe",

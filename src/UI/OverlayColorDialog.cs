@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -888,13 +888,15 @@ namespace FrameForge.UI
         /// <summary>读数统一走等宽字体，避免帧率跳动时数字左右抖。</summary>
         private Font Mono(float pt)
         {
-            string key = pt.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+            string key = pt.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + "|" +
+                Ui.S.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
             Font f;
             if (monoFonts.TryGetValue(key, out f)) return f;
-            try { f = new Font("Consolas", pt, FontStyle.Regular, GraphicsUnit.Point); }
+            float px = pt * Ui.S * (96f / 72f);
+            try { f = new Font("Consolas", px, FontStyle.Regular, GraphicsUnit.Pixel); }
             catch
             {
-                try { f = new Font(FontFamily.GenericMonospace, pt, FontStyle.Regular, GraphicsUnit.Point); }
+                try { f = new Font(FontFamily.GenericMonospace, px, FontStyle.Regular, GraphicsUnit.Pixel); }
                 catch { return Theme.F(pt, FontStyle.Regular); }
             }
             monoFonts[key] = f;

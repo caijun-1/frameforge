@@ -123,7 +123,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 - Fixed the first-run `0x80070002` startup error. Migration verifies the new task before removing legacy entries and leaves conflicts untouched.
 - Settings shows startup status and error codes. Copy a three-line diagnostic report for support.
 - Shared counter warm-up and window scans reduce duplicate work. PresentMon limits retries when frames are unavailable and leaves Windows diagnostic sessions running.
-- Both ink backgrounds are preserved. Cards now refresh correctly after resizing, and in-game HUD and RTSS readings are larger.
+- Both ink backgrounds are preserved. Cards now refresh correctly after resizing, and in-game HUD and RTSS readings are larger. Window text follows display scaling changes, and a missing subtitle on first paint is fixed.
 - Updates match assets by name and version, show byte-based progress and fall back to the release page sooner.
 
 ### v1.7.4

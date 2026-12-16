@@ -571,6 +571,7 @@ namespace FrameForge
                 else skip("Windows scheduler integration", uiNote);
                 check("support summary privacy", SupportSummary.SelfTest(out uiNote), uiNote);
                 check("ink backgrounds", Theme.SelfTestBackground(out uiNote), uiNote);
+                check("UI font scaling", Theme.SelfTestFonts(out uiNote), uiNote);
                 bool uiOk = UiRegressions.SelfTest(out uiNote);
                 check("UI state regressions", uiOk, uiNote);
             }

@@ -531,7 +531,11 @@ namespace FrameForge
             Fonts.Clear();
         }
 
-        /// <summary>字体按点数创建,由 GDI+ 依据 DPI 自动换算像素,天然适配缩放。</summary>
+        /// <summary>
+        /// 字体按 Ui.S 换算成像素创建(点值 × Ui.S × 96/72)。
+        /// 不用 GraphicsUnit.Point:点数由进程启动时的系统 DPI 换算,运行中改显示缩放后
+        /// 文字会停在旧比例,而布局已按新 Ui.S 收缩,看起来就是字大了一圈、显示不全。
+        /// </summary>
         public static Font F(float size, FontStyle style)
         {
             return F(Family, size, style);
@@ -545,16 +549,60 @@ namespace FrameForge
 
         private static Font F(string family, float size, FontStyle style)
         {
-            string key = family + "|" + size.ToString("0.##") + "|" + (int)style;
+            float scale = FrameForge.UI.Ui.S;
+            string key = family + "|" + size.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + "|" +
+                (int)style + "|" + scale.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
             Font f;
             if (Fonts.TryGetValue(key, out f)) return f;
-            try { f = new Font(family, size, style, GraphicsUnit.Point); }
-            catch { f = new Font(FontFamily.GenericSansSerif, size, style, GraphicsUnit.Point); }
+            float px = size * scale * (96f / 72f);
+            try { f = new Font(family, px, style, GraphicsUnit.Pixel); }
+            catch { f = new Font(FontFamily.GenericSansSerif, px, style, GraphicsUnit.Pixel); }
             Fonts[key] = f;
             return f;
         }
 
         public static Font Bold(float size) { return F(size, FontStyle.Bold); }
         public static Font Regular(float size) { return F(size, FontStyle.Regular); }
+
+        /// <summary>自检:界面字体随 Ui.S 缩放,且不再依赖系统 DPI(像素单位)。</summary>
+        public static bool SelfTestFonts(out string note)
+        {
+            float old = FrameForge.UI.Ui.S;
+            try
+            {
+                FrameForge.UI.Ui.S = 1f;
+                ResetFonts();
+                Font a = Regular(10f);
+                if (a.Unit != GraphicsUnit.Pixel) { note = "Ui.S=1 unit=" + a.Unit; return false; }
+                float expect1 = 10f * 96f / 72f;
+                if (Math.Abs(a.Size - expect1) > 0.05f) { note = "Ui.S=1 size=" + a.Size.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + " want " + expect1.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture); return false; }
+                int h1 = a.Height;
+
+                FrameForge.UI.Ui.S = 1.5f;
+                Font b = Regular(10f);
+                int h15 = b.Height;
+                if (h15 <= h1) { note = "height did not grow: " + h1 + " -> " + h15; return false; }
+                if (Math.Abs(b.Size - expect1 * 1.5f) > 0.05f) { note = "Ui.S=1.5 size=" + b.Size.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture); return false; }
+                if (ReferenceEquals(a, b)) { note = "cache ignored Ui.S"; return false; }
+
+                FrameForge.UI.Ui.S = 2f;
+                Font c = Regular(10f);
+                int h2 = c.Height;
+                if (h2 <= h15) { note = "height did not grow at 2x: " + h15 + " -> " + h2; return false; }
+                if (Math.Abs(c.Size - expect1 * 2f) > 0.05f) { note = "Ui.S=2 size=" + c.Size.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture); return false; }
+
+                ResetFonts();
+                Font d = Regular(10f);
+                if (d.Unit != GraphicsUnit.Pixel || Math.Abs(d.Size - expect1 * 2f) > 0.05f || ReferenceEquals(c, d)) { note = "reset did not rebuild for Ui.S=2"; return false; }
+                note = "pixel fonts follow Ui.S 1.0/1.5/2.0; heights " + h1 + "/" + h15 + "/" + h2;
+                return true;
+            }
+            catch (Exception ex) { note = ex.Message; return false; }
+            finally
+            {
+                FrameForge.UI.Ui.S = old;
+                ResetFonts();
+            }
+        }
     }
 }
