@@ -40,10 +40,17 @@ jobs:
         shell: pwsh
         run: |
           $log = Join-Path $env:TEMP "frameforge_selftest.log"
-          $p = Start-Process -FilePath ./FrameForge.exe -ArgumentList "--selftest" -Wait -PassThru
+          # Remove any stale log so the RESULT line below always comes from this run.
+          if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
+          $p = Start-Process -FilePath ./FrameForge.exe -ArgumentList "--selftest" -WindowStyle Hidden -Wait -PassThru
           if (Test-Path $log) { Get-Content $log -Encoding UTF8 }
-          if ($p.ExitCode -ne 0 -or !(Test-Path $log) -or !(Select-String -LiteralPath $log -Pattern '^RESULT: OK$')) {
-            throw "self test failed (exit $($p.ExitCode))"
+          $last = if (Test-Path -LiteralPath $log) {
+            Get-Content -LiteralPath $log -Encoding UTF8 | Where-Object { $_.Trim() -ne '' } | Select-Object -Last 1
+          } else { $null }
+          # presentmon/GPU tests may be skipped on CI; Program.cs then writes
+          # "RESULT: OK (N skipped)" and still exits 0.
+          if ($p.ExitCode -ne 0 -or !$last -or $last -notmatch '^RESULT: OK( \(\d+ skipped\))?$') {
+            throw "self test failed (exit $($p.ExitCode), last line: '$last')"
           }
 
       - id: upload
@@ -87,6 +94,11 @@ jobs:
         with:
           ref: ${{ github.event.release.tag_name || inputs.tag }}
 
+      - name: Verify local site assets exist
+        shell: pwsh
+        run: |
+          & ./tools/verify-site-assets.ps1
+
       - name: Verify tag, downloaded bytes and package metadata
         shell: bash
         run: |
@@ -104,4 +116,11 @@ jobs:
           grep -Fiq "$ACTUAL" packaging/chocolatey/tools/VERIFICATION.txt
           grep -Fiq "$ACTUAL" packaging/scoop/frameforge.json
           grep -Fiq "$ACTUAL" "packaging/winget/manifests/j/JunCai/FrameForge/$VERSION/JunCai.FrameForge.installer.yaml"
+          MANIFESTS="packaging/winget/manifests/j/JunCai/FrameForge/$VERSION"
+          for file in "$MANIFESTS"/*.yaml; do
+            grep -Fq '1.28.0.schema.json' "$file"
+            tr -d '\r' < "$file" | grep -Fx 'ManifestVersion: 1.28.0'
+            tr -d '\r' < "$file" | grep -Fx "PackageVersion: $VERSION"
+          done
+          tr -d '\r' < "$MANIFESTS/JunCai.FrameForge.locale.zh-CN.yaml" | grep -Fx 'PrivacyUrl: https://github.com/caijun-1/frameforge#数据与隐私'
           echo "$TAG $TAG_COMMIT $ACTUAL"

@@ -137,7 +137,7 @@ namespace FrameForge.UI
             Fps = new FpsEngine();
             Ov = new Overlay(St, Fps);
             Boost = new BoostEngine();
-            RealBoost = new GlobalBoost();
+            RealBoost = new GlobalBoost(Mon);
             Profiles = new ProfileStore();
             Profiles.Load();
 
@@ -433,6 +433,9 @@ namespace FrameForge.UI
         private void CheckCaptureGuard()
         {
             if (colorsClosing) return;
+            // 叠加层和滤镜都没开时没有需要让开的东西;只有守卫仍处于开启状态时才轮询,好把状态收尾。
+            if (!captureGuard && !EffectiveOverlayOn
+                && (St == null || EffectiveFilterSettings().FilterMode == 0)) return;
             bool active;
             try { active = Monitor.CaptureActive(); } catch { return; }
             if (active == captureGuard) return;

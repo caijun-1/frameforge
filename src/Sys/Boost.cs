@@ -909,7 +909,6 @@ namespace FrameForge.Sys
                     r.AffinityCores = CpuTopology.CoreCount(cr.Mask);
                     r.AffinityMoved = cr.Moved;
                     Confirm(tx, ActionKind.AFFINITY_MASK, cr.Ok, cr.Error, "");
-                    if (cp.GameMask != 0) coreScheduler.SnapshotCoreActions();
                 }
                 catch (Exception ex) { Log.Write("boost core scheduler: " + ex.Message); Confirm(tx, ActionKind.AFFINITY_MASK, false, ex.Message, ""); }
             }
@@ -1281,7 +1280,18 @@ namespace FrameForge.Sys
                         watchdogProcess = Process.Start(psi);
                         watchdogReady = watchdogProcess != null && signal.WaitOne(3000) && !watchdogProcess.HasExited;
                     }
-                    if (!watchdogReady) Log.Warn("boost watchdog not ready; system changes skipped");
+                    if (!watchdogReady)
+                    {
+                        // 未就绪的 watchdog 子进程必须回收：否则每次失败都会遗留一个等待父进程信号的进程。
+                        if (watchdogProcess != null)
+                        {
+                            try { if (!watchdogProcess.HasExited) { watchdogProcess.Kill(); watchdogProcess.WaitForExit(500); } }
+                            catch { }
+                            try { watchdogProcess.Dispose(); } catch { }
+                            watchdogProcess = null;
+                        }
+                        Log.Warn("boost watchdog not ready; system changes skipped");
+                    }
                     return watchdogReady;
                 }
                 catch (Exception ex)

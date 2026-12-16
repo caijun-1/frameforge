@@ -42,10 +42,13 @@ jobs:
         shell: pwsh
         run: |
           $log = Join-Path $env:TEMP "frameforge_selftest.log"
-          Remove-Item $log -ErrorAction SilentlyContinue
-          $p = Start-Process -FilePath ./FrameForge.exe -ArgumentList "--selftest" -Wait -PassThru
-          if (Test-Path $log) { Get-Content $log -Encoding UTF8 }
-          if ($p.ExitCode -ne 0) { throw "self test failed (exit $($p.ExitCode))" }
+          if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
+          $p = Start-Process -FilePath ./FrameForge.exe -ArgumentList "--selftest" -WindowStyle Hidden -Wait -PassThru
+          $lines = @(Get-Content -LiteralPath $log -Encoding UTF8 | Where-Object { $_.Trim() })
+          $lines
+          if ($p.ExitCode -ne 0 -or !$lines.Count -or $lines[-1] -notmatch '^RESULT: OK( \(\d+ skipped\))?$') {
+            throw "self test failed or missing a final result (exit $($p.ExitCode))"
+          }
 
       - uses: actions/upload-artifact@v4
         if: always()

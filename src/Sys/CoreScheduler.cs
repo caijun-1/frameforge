@@ -315,7 +315,7 @@ namespace FrameForge.Sys
             if (idealCpu >= 0)
             {
                 var a = BoostJournal.NewAction(new Transaction(), ActionKind.IDEAL_CPU,
-                    new ProcessGuard(), "64", idealCpu.ToString(CultureInfo.InvariantCulture));
+                    BoostJournal.MakeGuard(snap.GamePid, snap.GameName, -1), "64", idealCpu.ToString(CultureInfo.InvariantCulture));
                 a.Status = ActionStatus.APPLIED_CONFIRMED;
                 list.Add(a);
             }

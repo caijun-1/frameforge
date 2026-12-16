@@ -17,8 +17,11 @@ namespace FrameForge.Sys
         private readonly List<double> valList = new List<double>();
         private readonly List<string> nameList = new List<string>();
         private bool valid;
+        private bool opened;
 
-        public PdhCounter(string path)
+        public PdhCounter(string path) : this(path, true) { }
+
+        internal PdhCounter(string path, bool warmNow)
         {
             try
             {
@@ -26,15 +29,42 @@ namespace FrameForge.Sys
                 IntPtr c;
                 if (Native.PdhAddEnglishCounter(query, path, IntPtr.Zero, out c) != 0) return;
                 counter = c;
-                Native.PdhCollectQueryData(query);
-                System.Threading.Thread.Sleep(120);
-                Native.PdhCollectQueryData(query);
-                valid = true;
+                opened = true;
+                if (warmNow)
+                {
+                    Native.PdhCollectQueryData(query);
+                    System.Threading.Thread.Sleep(120);
+                    Native.PdhCollectQueryData(query);
+                    valid = true;
+                }
             }
             catch (Exception ex)
             {
                 Log.Write("pdh open " + path + ": " + ex.Message);
                 valid = false;
+            }
+        }
+
+        /// <summary>
+        /// 批量预热:先让所有计数器各采一次,只等一个采样间隔,再统一采第二次。
+        /// 逐个构造时每个计数器都要 Sleep(120),启动时会白等 4 个间隔。
+        /// </summary>
+        internal static void WarmAll(params PdhCounter[] counters)
+        {
+            int n = 0;
+            for (int i = 0; i < counters.Length; i++)
+            {
+                PdhCounter c = counters[i];
+                if (c == null || !c.opened) continue;
+                try { Native.PdhCollectQueryData(c.query); n++; } catch { }
+            }
+            if (n == 0) return;
+            System.Threading.Thread.Sleep(120);
+            for (int i = 0; i < counters.Length; i++)
+            {
+                PdhCounter c = counters[i];
+                if (c == null || !c.opened) continue;
+                try { Native.PdhCollectQueryData(c.query); c.valid = true; } catch { }
             }
         }
 

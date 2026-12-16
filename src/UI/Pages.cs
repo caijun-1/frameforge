@@ -2166,7 +2166,9 @@ namespace FrameForge.UI
         private readonly Hairline adminLine;
         private readonly FlatButton btnFps, btnRetryFps, btnRtss, btnRtssUninstall, btnAdmin, btnLog, btnWhitelist, btnRestore, btnCheckUpdate;
         private readonly TextLabel langTitle, themeTitle, autoTitle, autoSub, trayTitle, traySub;
-        private readonly FlatButton btnAutoRepair;
+        private readonly FlatButton btnAutoRepair, btnDiagnostics;
+        private AutostartResult shownStartup;
+        private bool shownStartupBusy, showStartupAction;
         private readonly TextLabel boostProfileTitle, boostProfileSub;
         private readonly TextLabel realBoostTitle, realBoostSub;
         private readonly TextLabel showGraphTitle, osdToastTitle;
@@ -2231,6 +2233,7 @@ namespace FrameForge.UI
             autoTitle = RowTitle(I18n.T("set.autostart"));
             autoSub = RowSub("");
             autoSub.Ellipsis = true;
+            autoSub.Align = ContentAlignment.MiddleRight;
             tgAuto = new Toggle { Enabled = false };
             tgAuto.CheckedChanged += delegate { Host.SetAutostart(tgAuto.Checked); };
             btnAutoRepair = new FlatButton { FontPt = 8.5f, Visible = false };
@@ -2532,6 +2535,10 @@ namespace FrameForge.UI
             aboutName.Size = 10f;
             aboutName.Style = FontStyle.Bold;
             aboutName.Text = I18n.T("set.version");
+            btnDiagnostics = new FlatButton { Text = I18n.T("set.diag.copy"), FontPt = 9f, Primary = false };
+            btnDiagnostics.AccessibleDescription = I18n.T("set.diag.hint");
+            tips.SetToolTip(btnDiagnostics, btnDiagnostics.AccessibleDescription);
+            btnDiagnostics.Click += delegate { Host.CopyDiagnostics(); };
             aboutNotice = new TextLabel();
             aboutNotice.Size = 8.5f;
             aboutNotice.ForeColor = Theme.Sub;
@@ -2558,6 +2565,7 @@ namespace FrameForge.UI
             btnCheckUpdate.Click += delegate { Host.CheckUpdates(true); };
 
             aboutCard.Controls.Add(aboutName);
+            aboutCard.Controls.Add(btnDiagnostics);
             aboutCard.Controls.Add(aboutNotice);
             aboutCard.Controls.Add(aboutEnv);
             aboutCard.Controls.Add(btnLog);
@@ -2630,21 +2638,43 @@ namespace FrameForge.UI
             var worker = Host.AutoStartup;
             var result = worker.Latest;
             bool busy = worker.Busy;
+            if (ReferenceEquals(result, shownStartup) && busy == shownStartupBusy) return;
+            shownStartup = result;
+            shownStartupBusy = busy;
+            btnDiagnostics.Enabled = !busy;
             bool repair = result.State == AutostartState.Repair;
             bool unknown = result.State == AutostartState.Unknown;
             bool conflict = result.State == AutostartState.Conflict;
             tgAuto.SetSilent(result.State == AutostartState.On || (repair && result.HasEntry));
             tgAuto.Enabled = !busy && !unknown && !conflict;
-            btnAutoRepair.Visible = !busy && (repair || unknown);
+            showStartupAction = !busy && (repair || unknown || conflict);
+            btnAutoRepair.Visible = showStartupAction;
             btnAutoRepair.Text = I18n.T(repair ? "set.autostart.repair" : "set.autostart.retry");
-            autoSub.Visible = busy || conflict || (result.Failed && !btnAutoRepair.Visible);
-            autoSub.ForeColor = busy ? Theme.Sub : Theme.Warn;
-            autoSub.Text = I18n.T(busy ? "set.autostart.busy" : conflict ? "set.autostart.conflict.short" : "set.autostart.verify.short");
+            autoSub.ForeColor = !busy && (showStartupAction || result.Failed) ? Theme.Warn : Theme.Sub;
+            if (busy) autoSub.Text = I18n.T("set.autostart.busy");
+            else if (conflict) autoSub.Text = I18n.T("set.autostart.conflict.short");
+            else if (result.ErrorCode != 0) autoSub.Text = "0x" + result.ErrorCode.ToString("X8");
+            else if (result.Failed || unknown) autoSub.Text = I18n.T("set.autostart.verify.short");
+            else if (repair) autoSub.Text = I18n.T(result.Issue == StartupIssue.LegacyRun ? "set.autostart.legacy.short" :
+                result.Issue == StartupIssue.Moved ? "set.autostart.moved.short" : "set.autostart.invalid.short");
+            else autoSub.Text = I18n.T(result.State == AutostartState.On ? "set.autostart.ready" : "set.autostart.off");
+            LayoutStartupStatus();
             string detail = conflict ? I18n.T("set.autostart.conflict") : I18n.T("set.autostart.sub");
             if (result.Detail.Length != 0) detail += Environment.NewLine + result.Detail;
+            tgAuto.AccessibleName = autoTitle.Text;
+            tgAuto.AccessibleDescription = detail;
+            btnAutoRepair.AccessibleDescription = detail;
+            tips.SetToolTip(autoTitle, detail);
             tips.SetToolTip(tgAuto, detail);
             tips.SetToolTip(autoSub, detail);
             tips.SetToolTip(btnAutoRepair, detail);
+        }
+
+        private void LayoutStartupStatus()
+        {
+            int right = showStartupAction ? btnAutoRepair.Left : tgAuto.Left;
+            int left = autoTitle.Right + Ui.Px(6);
+            autoSub.SetBounds(left, Ui.Px(110), Math.Max(0, right - left - Ui.Px(10)), Ui.Px(22));
         }
 
         public void UpdateStatus()
@@ -3129,11 +3159,10 @@ namespace FrameForge.UI
             updateSub.Visible = false;
 
             int autoX = colW - pad - toggleW;
-            int autoSpace = Math.Max(Ui.Px(90), (autoX - pad) / 2);
-            autoTitle.SetBounds(pad, Ui.Px(110), autoX - pad - autoSpace - Ui.Px(8), Ui.Px(22));
+            autoTitle.SetBounds(pad, Ui.Px(110), Ui.Px(146), Ui.Px(22));
             btnAutoRepair.SetBounds(autoX - Ui.Px(115), Ui.Px(109), Ui.Px(108), Ui.Px(23));
-            autoSub.SetBounds(autoX - autoSpace, Ui.Px(110), autoSpace - Ui.Px(6), Ui.Px(22));
             tgAuto.SetBounds(autoX, Ui.Px(110), toggleW, Ui.Px(22));
+            LayoutStartupStatus();
 
             trayTitle.SetBounds(pad, Ui.Px(138), colW - pad * 2 - toggleW - Ui.Px(10), Ui.Px(22));
             tgTray.SetBounds(colW - pad - toggleW, Ui.Px(138), toggleW, Ui.Px(22));
@@ -3229,7 +3258,10 @@ namespace FrameForge.UI
             // 关于卡最小只需 174 逻辑像素:版本、声明、环境各一行,按钮收在卡内。
             // 之前按 228 算,窗口高度不够时按钮会被卡片下沿裁掉。
             int aboutExtra = Math.Max(0, aboutH - Ui.Px(174));
-            aboutName.SetBounds(pad, Ui.Px(44) + aboutExtra / 8, colW - pad * 2, Ui.Px(22));
+            int versionY = Ui.Px(44) + aboutExtra / 8;
+            int diagW = Ui.Px(142);
+            aboutName.SetBounds(pad, versionY, colW - pad * 2 - diagW - Ui.Px(8), Ui.Px(22));
+            btnDiagnostics.SetBounds(colW - pad - diagW, versionY - Ui.Px(3), diagW, Ui.Px(26));
             aboutNotice.SetBounds(pad, Ui.Px(70) + aboutExtra * 2 / 8, colW - pad * 2, Ui.Px(30));
             aboutEnv.SetBounds(pad, Ui.Px(104) + aboutExtra * 5 / 8, colW - pad * 2, Ui.Px(18));
             // 日志与“立即检查”并排,给更新一个不用进设置开关的入口。

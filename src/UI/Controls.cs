@@ -166,6 +166,7 @@ namespace FrameForge.UI
         private Size glassSize;
         private bool glassDark;
         private Point glassOrigin;
+        private int glassRevision;
 
         // 整张卡片的最终外观(圆角外清晰背景 + 内层玻璃 + 边框)也只算一次,
         // 每帧只贴一张图,切页时不再每张卡都重画背景和玻璃。
@@ -173,6 +174,7 @@ namespace FrameForge.UI
         private Size faceSize;
         private bool faceDark;
         private Point faceOrigin;
+        private int faceRevision;
 
         /// <summary>按窗口坐标重建页面底纹,圆角外和页面无缝衔接;无卡片底的控件也能复用。</summary>
         public static void PaintBackdrop(Graphics g, Control c)
@@ -186,13 +188,14 @@ namespace FrameForge.UI
             if (Width <= 0 || Height <= 0) return null;
             Point o = Ui.Origin(this);
             if (glass != null && glassSize.Width == Width && glassSize.Height == Height
-                && glassDark == Theme.Dark && glassOrigin == o)
+                && glassDark == Theme.Dark && glassOrigin == o && glassRevision == Theme.BackgroundRevision)
                 return glass;
 
             if (glass != null) { glass.Dispose(); glass = null; }
             glass = new Bitmap(Width, Height, PixelFormat.Format32bppPArgb);
             glassSize = new Size(Width, Height);
             glassDark = Theme.Dark;
+            glassRevision = Theme.BackgroundRevision;
             glassOrigin = o;
             using (Graphics gg = Graphics.FromImage(glass))
             {
@@ -220,12 +223,20 @@ namespace FrameForge.UI
             Face();
         }
 
+        internal bool CheckBackgroundRefresh()
+        {
+            Bitmap oldGlass = glass, oldFace = face;
+            WarmFace();
+            return glass != null && face != null && glass != oldGlass && face != oldFace
+                && glassRevision == Theme.BackgroundRevision && faceRevision == Theme.BackgroundRevision;
+        }
+
         private Bitmap Face()
         {
             if (Width <= 0 || Height <= 0) return null;
             Point o = Ui.Origin(this);
             if (face != null && faceSize.Width == Width && faceSize.Height == Height
-                && faceDark == Theme.Dark && faceOrigin == o)
+                && faceDark == Theme.Dark && faceOrigin == o && faceRevision == Theme.BackgroundRevision)
                 return face;
 
             if (face != null) { face.Dispose(); face = null; }
@@ -251,6 +262,7 @@ namespace FrameForge.UI
             face = img;
             faceSize = new Size(Width, Height);
             faceDark = Theme.Dark;
+            faceRevision = Theme.BackgroundRevision;
             faceOrigin = o;
             return face;
         }
@@ -1031,6 +1043,7 @@ namespace FrameForge.UI
                 disp = v;
             }
             if (need && !t.Enabled) t.Start();
+            else if (!need) return;
             Invalidate();
         }
 

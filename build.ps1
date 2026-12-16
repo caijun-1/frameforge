@@ -2,7 +2,8 @@
 # The shipped csc only understands C# 5, so never add /langversion:latest.
 
 # -VersionedOutput: keep a local build next to (not on top of) the installed build.
-param([switch]$VersionedOutput)
+# -Force: allow -VersionedOutput to overwrite an existing frozen deliverables\vX.Y.Z artifact.
+param([switch]$VersionedOutput, [switch]$Force)
 
 $ErrorActionPreference = "Stop"
 
@@ -51,8 +52,13 @@ Write-Host ("version: " + $ver)
 
 if ($VersionedOutput) {
     $outDir = Join-Path $root ("deliverables\v" + $ver)
-    [IO.Directory]::CreateDirectory($outDir) | Out-Null
     $out = Join-Path $outDir "FrameForge.exe"
+    # 已发布的 deliverables 是冻结产物:没有 -Force 时绝不覆盖。
+    $existing = @($out, ($out + ".sha256")) | Where-Object { Test-Path -LiteralPath $_ }
+    if (-not $Force -and $existing.Count -gt 0) {
+        throw ("release artifacts are frozen: " + $existing[0] + " already exists; pass -Force to overwrite a published release deliberately")
+    }
+    [IO.Directory]::CreateDirectory($outDir) | Out-Null
 }
 
 $src = @(Get-ChildItem -Path (Join-Path $root "src") -Filter *.cs -Recurse |
@@ -90,8 +96,9 @@ $f = Get-Item $out
 Write-Host ("done: " + $f.FullName)
 Write-Host ("size: " + [math]::Round($f.Length / 1KB, 1) + " KB")
 
-if ($VersionedOutput) {
-    $sha = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
-    [IO.File]::WriteAllText(($out + ".sha256"), ($sha + "  FrameForge.exe" + [Environment]::NewLine), [Text.Encoding]::ASCII)
-    Write-Host ("local SHA-256: " + $sha)
-}
+# 两种模式都写小写 SHA-256 sidecar,根目录 FrameForge.exe.sha256 不会过期。
+$sha = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
+$sidecar = $out + ".sha256"
+[IO.File]::WriteAllText($sidecar, ($sha + "  FrameForge.exe" + [Environment]::NewLine), [Text.Encoding]::ASCII)
+Write-Host ("sidecar: " + $sidecar)
+Write-Host ("local SHA-256: " + $sha)

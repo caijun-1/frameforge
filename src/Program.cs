@@ -565,6 +565,12 @@ namespace FrameForge
             try
             {
                 string uiNote;
+                check("Windows startup lifecycle", WindowsAutostart.SelfTestLifecycle(out uiNote), uiNote);
+                bool? scheduler = WindowsAutostart.SelfTestScheduler(out uiNote);
+                if (scheduler.HasValue) check("Windows scheduler integration", scheduler.Value, uiNote);
+                else skip("Windows scheduler integration", uiNote);
+                check("support summary privacy", SupportSummary.SelfTest(out uiNote), uiNote);
+                check("ink backgrounds", Theme.SelfTestBackground(out uiNote), uiNote);
                 bool uiOk = UiRegressions.SelfTest(out uiNote);
                 check("UI state regressions", uiOk, uiNote);
             }
@@ -1219,6 +1225,7 @@ namespace FrameForge
                 string info;
                 check("settings preserve unreadable/original and backup", Settings.SelfTestPersistence(out info), info);
                 check("update exact PE release version", UpdateCheck.SelfTestVersion(out info), info);
+                check("update assets and progress", UpdateCheck.SelfTestDownload(out info), info);
                 check("update atomic replace and rollback", UpdateInstaller.SelfTest(out info), info);
             }
             catch (Exception ex) { check("settings/updater test", false, ex.Message); }

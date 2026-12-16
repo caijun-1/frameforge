@@ -13,12 +13,12 @@
   <img src="https://img.shields.io/badge/.NET%20Framework-4.8-512BD4" alt=".NET Framework 4.8">
   <img src="https://img.shields.io/badge/size-7%20MB-brightgreen" alt="size 7 MB">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
-  <img src="https://img.shields.io/badge/source-1.7.4-orange" alt="Source v1.7.4">
+  <img src="https://img.shields.io/badge/source-1.7.5-orange" alt="Source v1.7.5">
 </p>
 
-<p align="center"><a href="https://github.com/caijun-1/frameforge/releases/latest">下载最新版 (v1.7.4)</a> · <a href="https://caijun-1.github.io/frameforge/">项目主页</a> · <a href="#为什么选择-frameforge">对比优势</a> · <a href="README.en.md">English</a></p>
+<p align="center"><a href="https://github.com/caijun-1/frameforge/releases/latest">下载最新版 (v1.7.5)</a> · <a href="https://caijun-1.github.io/frameforge/">项目主页</a> · <a href="#为什么选择-frameforge">对比优势</a> · <a href="README.en.md">English</a></p>
 
-<p align="center"><img src="docs/social-preview.zh-CN.png" width="840" alt="FrameForge v1.7.4"></p>
+<p align="center"><img src="docs/social-preview.zh-CN.png" width="840" alt="FrameForge v1.7.5"></p>
 
 ---
 
@@ -225,7 +225,8 @@ PresentMon 是在运行时按需下载的独立 exe（MIT 协议），不随本�
 - 游戏名映射：同目录的 `games.ini`，可自行添加「进程名=游戏名」
 - 战绩：同目录的 `sessions.dat`（纯文本，一行一局，可直接编辑或删除）
 - 日志：`%LOCALAPPDATA%\FrameForge\log.txt`（超过 1 MB 轮转一份）
-- 默认不联网、不上传任何数据。网络请求只有两项且都由你触发：下载 PresentMon、打开「设置 → 检查更新」后查询 GitHub 最新版本号（只读版本号与发布页链接，不发送任何本地数据）。
+- 默认关闭自动检查更新。手动检查或开启启动检查时会访问 GitHub。安装更新、下载 PresentMon 或安装可选的 RTSS 时需要联网。程序不上传本地设置、战绩或日志。
+- 「设置 → 关于 → 复制诊断」只将三行状态摘要写入剪贴板，包含版本、系统、权限、自启、设置和采集状态，不包含用户名、文件路径、游戏名、进程号和原始日志。是否分享由你决定。
 
 ## 从源码构建
 
@@ -261,7 +262,8 @@ frameforge/
 │   ├── Sys/
 │   │   ├── Monitor.cs     # CPU / 内存 / GPU 采样
 │   │   ├── Pdh.cs / Nvml.cs   # 性能计数器与显卡传感器
-│   │   ├── Fps.cs         # PresentMon 下载与帧率读取
+│   │   ├── Fps.cs / FpsCapture.cs # PresentMon 下载、进程级帧率采集、重试与会话清理
+│   │   ├── Autostart.cs   # 开机自启计划任务的创建、修复与校验
 │   │   ├── GameDb.cs      # 进程名 → 真实游戏名识别
 │   │   ├── Sessions.cs    # 单局战绩采集、归档与 CSV 导出
 │   │   ├── Boost.cs       # 加速项与回滚
@@ -270,7 +272,8 @@ frameforge/
 │   │   ├── Compat.cs      # 兼容性标记：按游戏关闭全屏优化、窗口化游戏优化
 │   │   ├── Tune.cs        # 设置调节与原值日志（预设、推荐值）
 │   │   ├── Display.cs     # 显示器硬件亮度（DDC/CI）
-│   │   ├── Update.cs      # 只读查询 GitHub 最新版本
+│   │   ├── Update.cs      # 查询、下载并校验更新（保留回滚）
+│   │   ├── SupportSummary.cs # 三行诊断摘要（仅状态，不含隐私）
 │   │   ├── Topology.cs    # CPU 物理核心拓扑
 │   │   ├── Affinity.cs    # 核心独占与其他进程避让
 │   │   ├── Interrupts.cs  # 网卡 / 显卡中断亲和性
@@ -292,8 +295,12 @@ frameforge/
 │       ├── BoostDialog.cs     # 自定义模式的「编辑选项」弹窗
 │       ├── ReportForm.cs      # 赛后性能报告弹窗
 │       ├── Controls.cs / Widgets.cs # 自绘控件库
+├── tools/                 # 发布、校验与元数据回填脚本
+├── packaging/             # Chocolatey / Scoop / WinGet 清单
 └── docs/
     ├── FEASIBILITY.md     # 技术选型与取舍
+    ├── RELEASE_GUIDE.md   # 版本发布手册
+    ├── PROMOTION_KIT.md   # 宣传素材与文案
     └── screenshots/
 ```
 
@@ -308,6 +315,16 @@ frameforge/
 - 仅支持 Windows；Linux / macOS 不在计划内。
 
 ## 更新日志
+
+### v1.7.5
+
+> [完整说明](docs/release-notes/v1.7.5.md) · 新装 Windows 可直接开启自启，移动程序后可在设置中修复。
+
+- 修复首次查询计划任务时的 `0x80070002`。迁移旧启动项前先验证新任务，遇到同名冲突保留原项。
+- 设置页显示自启状态和错误码，新增「复制诊断」，可用三行摘要反馈问题。
+- 合并性能计数器预热和重复窗口扫描，减少 PresentMon 无数据时的重试开销，保留 Windows 诊断会话。
+- 保留深浅色水墨底图，修复缩放后卡片背景缓存，放大游戏内 HUD 和 RTSS 读数。
+- 更新器按附件名称和版本匹配下载地址，按实际传输量显示进度。接口不可用时直接尝试发布页。
 
 ### v1.7.4
 
@@ -749,7 +766,7 @@ frameforge/
 
 [MIT](LICENSE)。第三方组件声明见 [NOTICE](NOTICE)。
 
-发布件由 CI 从 tag 构建后签名，校验方式与「不做什么」见 [SIGNING.md](SIGNING.md)；漏洞报告见 [SECURITY.md](SECURITY.md)。
+发布件由维护者从 tag 源码在本地构建、自检并校验哈希后发布，当前未做 Authenticode 代码签名；校验方式与「不做什么」见 [SIGNING.md](SIGNING.md)，漏洞报告见 [SECURITY.md](SECURITY.md)。
 
 ---
 
@@ -1088,10 +1105,11 @@ No Visual Studio or .NET SDK needed — the in-box `csc.exe` compiles the source
 
 ### Data
 
-Settings and logs live in `%LOCALAPPDATA%\FrameForge\`. Nothing is uploaded. The only network requests are user-triggered: the PresentMon download, and a read-only GitHub lookup of the latest release after you turn on **Check for updates**.
+Settings, session records and logs stay local. Manual or enabled startup checks contact GitHub. Installing updates, PresentMon or optional RTSS requires network access. Copy diagnostics writes a short report to the clipboard only.
 
 ### License
 
 [MIT](LICENSE). Third-party notices in [NOTICE](NOTICE). Release builds are
-code-signed from CI — see [SIGNING.md](SIGNING.md); vulnerability reports go
-through [SECURITY.md](SECURITY.md).
+compiled locally from tagged source, self-tested, and published through a verified
+REST flow; they are not Authenticode-signed at this time — see
+[SIGNING.md](SIGNING.md); vulnerability reports go through [SECURITY.md](SECURITY.md).

@@ -47,6 +47,37 @@ namespace FrameForge
         private static Bitmap bgCache, bgBlur;
         private static Size bgSize;
         private static bool bgDark;
+        private static bool paletteReady;
+        internal static int BackgroundRevision { get; private set; }
+
+        internal static bool SelfTestBackground(out string note)
+        {
+            note = "light and dark ink resources";
+            if (bgArt == null || bgArtDark == null) return false;
+            bool dark = Dark;
+            try
+            {
+                using (var card = new UI.Card { Size = new Size(120, 72) })
+                {
+                    foreach (bool mode in new[] { false, true })
+                    {
+                        Set(mode);
+                        PrepareBackground(new Size(360, 240));
+                        int first = BackgroundRevision;
+                        card.WarmFace();
+                        PrepareBackground(new Size(360, 240));
+                        note = "reuse matching background";
+                        if (first != BackgroundRevision || bgCache == null || bgBlur == null) return false;
+                        PrepareBackground(new Size(400, 260));
+                        note = "invalidate fixed-size card when its background changes";
+                        if (first == BackgroundRevision || !card.CheckBackgroundRefresh()) return false;
+                    }
+                }
+                note = "both embedded ink backgrounds, cache reuse, fixed-size glass card refresh after resize";
+                return true;
+            }
+            finally { Set(dark); PrepareBackground(bgSize); }
+        }
 
         // 表盘上的小剑图标(去背景 PNG),按非透明区域裁切后绘制。
         public static Bitmap Sword;
@@ -121,6 +152,7 @@ namespace FrameForge
 
         public static void Set(bool dark)
         {
+            if (paletteReady && Dark == dark) return;
             Dark = dark;
             if (!dark)
             {
@@ -161,7 +193,10 @@ namespace FrameForge
                 Danger = Hex("#C0281F");
             }
             ApplyAccent();
-            BuildTexture();
+            paletteReady = true;
+            // The old procedural texture is a fallback only. Normal launches use the embedded artwork.
+            if (texBrush != null) { texBrush.Dispose(); texBrush = null; }
+            if (tex != null) { tex.Dispose(); tex = null; }
         }
 
         /// <summary>切换强调色档位:三档都是朱砂红系,只调明度。</summary>
@@ -319,6 +354,8 @@ namespace FrameForge
             bgBlur = Blur(nb);
             bgSize = size;
             bgDark = Dark;
+            // Invalidate even fixed-size cards after a resize or the first full window paint.
+            BackgroundRevision++;
         }
 
         /// <summary>缩小再放大得到的柔和模糊,足够做毛玻璃底,而且只在尺寸变化时算一次。</summary>

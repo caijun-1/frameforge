@@ -352,8 +352,9 @@ namespace FrameForge.UI
         {
             if (v < 0) v = 0;
             if (v > 1) v = 1;
-            sub = subText == null ? "" : subText;
-            if (Math.Abs(v - target) < 0.0005) { Invalidate(); return; }
+            string nextSub = subText == null ? "" : subText;
+            if (Math.Abs(v - target) < 0.0005 && nextSub == sub) return;
+            sub = nextSub;
             target = v;
             if (t == null)
             {
@@ -456,9 +457,13 @@ namespace FrameForge.UI
         {
             if (v == null) return;
             if (vals.Length != v.Length) vals = new double[v.Length];
+            bool changed = false;
             for (int i = 0; i < v.Length; i++)
-                vals[i] = v[i] < 0 ? 0 : (v[i] > 1 ? 1 : v[i]);
-            Invalidate();
+            {
+                double n = v[i] < 0 ? 0 : (v[i] > 1 ? 1 : v[i]);
+                if (Math.Abs(n - vals[i]) > 0.0005) { vals[i] = n; changed = true; }
+            }
+            if (changed) Invalidate();
         }
 
         private static PointF P(float cx, float cy, float r, double deg)

@@ -13,6 +13,7 @@ namespace FrameForge.Sys
     /// <summary>一次系统采样。取不到的字段保持 -1,界面显示 — 而不是猜。</summary>
     public class SysSample
     {
+        internal int SampledAt;
         public double Cpu = -1;
         public double Gpu = -1;
         public double GpuTemp = -1;
@@ -82,7 +83,11 @@ namespace FrameForge.Sys
         private int lastLoggedPid = -2;
         private int lastLoggedGamePid = -2;
         private int lastForegroundPid = -1;
-        private DateTime lastScan = DateTime.MinValue;
+        private int lastScan;
+        private int rescanRequested = 1;
+        // 已跟踪到活着的游戏窗口时,全窗口扫描可以放慢:前台切换仍即时评估,后台窗口变化有 5 秒兜底。
+        private const int ScanEveryMs = 1500;
+        private const int TrackedScanEveryMs = 5000;
 
         // 每个进程的 GPU 3D 引擎占用(来自 PDH 的 GPU Engine 计数器实例名),
         // 是识别"没见过的窗口化游戏"最硬的一条证据。
@@ -235,20 +240,36 @@ namespace FrameForge.Sys
         /// <summary>手动标记/排除后立刻重扫,不必等下一个 1.5 秒周期。</summary>
         public void Rescan()
         {
-            lastScan = DateTime.MinValue;
-            lastForegroundPid = -1;
+            Interlocked.Exchange(ref rescanRequested, 1);
             try { wakeEvent.Set(); } catch { }
         }
 
         public volatile SysSample Current = new SysSample();
         public event Action<SysSample> Updated;
 
+        // Reuse a fresh positive or negative result only while the same app has focus.
+        internal bool TryRecentGame(int foregroundPid, out int pid)
+        {
+            SysSample sample = Current;
+            pid = -1;
+            if (!running || !CanReuse(sample, foregroundPid, Environment.TickCount)) return false;
+            pid = sample.GamePid;
+            return true;
+        }
+
+        private static bool CanReuse(SysSample sample, int foregroundPid, int now)
+        {
+            return sample != null && sample.ForegroundPid >= 0 && sample.ForegroundPid == foregroundPid
+                && unchecked((uint)(now - sample.SampledAt)) < 2000U;
+        }
+
         public Monitor()
         {
-            cpuUtil = new PdhCounter(@"\Processor Information(_Total)\% Processor Time");
-            cpuUtility = new PdhCounter(@"\Processor Information(_Total)\% Processor Utility");
-            gpuEngine = new PdhCounter(@"\GPU Engine(*)\Utilization Percentage");
-            gpuMem = new PdhCounter(@"\GPU Adapter Memory(*)\Dedicated Usage");
+            cpuUtil = new PdhCounter(@"\Processor Information(_Total)\% Processor Time", false);
+            cpuUtility = new PdhCounter(@"\Processor Information(_Total)\% Processor Utility", false);
+            gpuEngine = new PdhCounter(@"\GPU Engine(*)\Utilization Percentage", false);
+            gpuMem = new PdhCounter(@"\GPU Adapter Memory(*)\Dedicated Usage", false);
+            PdhCounter.WarmAll(cpuUtil, cpuUtility, gpuEngine, gpuMem);
             nvml = new Nvml();
             nvml.Init();
             // NVML 不认 AMD 卡,这时改用驱动自带的 ADL;都没有就只剩系统计数器。
@@ -388,6 +409,7 @@ namespace FrameForge.Sys
                     {
                         SysSample sample = testSample == null ? Sample() : testSample();
                         if (!running) break;
+                        sample.SampledAt = Environment.TickCount;
                         Current = sample;
                     }
                     catch (Exception ex) { Log.Write("monitor: " + ex.Message); }
@@ -509,12 +531,16 @@ namespace FrameForge.Sys
             s.ForegroundName = Native.ProcessName(fgPid);
 
             // ---- 游戏识别 ----
-            // 不再只看前台窗口:每 1.5 秒全量扫一遍顶层窗口,前台一变也立刻单独评估。
+            // 跟踪窗口仍属于原进程时降低全量扫描频率，前台切换仍即时评估。
             // 游戏切分辨率、无边框/独占切换、启动器退场都会换窗口句柄,只盯前台必然漏。
-            DateTime now = DateTime.UtcNow;
+            int now = Environment.TickCount;
             int gamePid = -1;
             IntPtr gameHwnd = IntPtr.Zero;
-            bool scanned = (now - lastScan).TotalMilliseconds >= 1500;
+            int owner;
+            bool tracked = lastGamePid > 0 && lastGameHwnd != IntPtr.Zero
+                && Native.GetWindowThreadProcessId(lastGameHwnd, out owner) != 0 && owner == lastGamePid;
+            bool scanned = Interlocked.Exchange(ref rescanRequested, 0) != 0
+                || unchecked((uint)(now - lastScan)) >= (tracked ? TrackedScanEveryMs : ScanEveryMs);
             if (scanned)
             {
                 lastScan = now;
@@ -538,8 +564,7 @@ namespace FrameForge.Sys
             // 这里让状态稳住,自动加速和帧率跟踪不会反复启停。
             if (gamePid <= 0 && lastGamePid > 0 && ProcessAlive(lastGamePid))
             {
-                IntPtr h2 = (lastGameHwnd != IntPtr.Zero && Native.IsWindow(lastGameHwnd))
-                    ? lastGameHwnd : FindWindowForPid(lastGamePid);
+                IntPtr h2 = tracked ? lastGameHwnd : FindWindowForPid(lastGamePid);
                 if (h2 != IntPtr.Zero || GpuPid3D(lastGamePid) >= 1.0)
                 {
                     gamePid = lastGamePid;
@@ -574,12 +599,12 @@ namespace FrameForge.Sys
                 {
                     gamePid = lastGamePid;
                     name = lastGameName;
-                    gameHwnd = lastGameHwnd;
+                    gameHwnd = tracked ? lastGameHwnd : IntPtr.Zero;
                 }
                 if (name.Length == 0 && gamePid == lastGamePid) name = lastGameName;
                 lastGamePid = gamePid;
                 lastGameName = name;
-                if (gameHwnd != IntPtr.Zero) lastGameHwnd = gameHwnd;
+                lastGameHwnd = gameHwnd;
                 lock (confirmedGames) { confirmedGames[gamePid] = DateTime.UtcNow; }
             }
             else if (lastGamePid > 0 && !ProcessAlive(lastGamePid))
@@ -591,6 +616,7 @@ namespace FrameForge.Sys
                 lastGameName = "";
                 lastGameHwnd = IntPtr.Zero;
             }
+            else if (!tracked) lastGameHwnd = IntPtr.Zero;
 
             if (lastGamePid != lastLoggedGamePid)
             {
@@ -1054,12 +1080,34 @@ namespace FrameForge.Sys
         }
 
         private static int lastQuns = -1;
+        private sealed class FullscreenSample
+        {
+            internal int Pid, At;
+            internal IntPtr Foreground;
+            internal bool Exclusive;
+        }
+        private static volatile FullscreenSample exclusiveCache;
+        private const int ExclusiveCacheMs = 1000;
 
         /// <summary>
         /// 当前是否有 D3D 应用处于独占全屏。独占全屏的交换链不经过 DWM,
         /// 任何分层置顶窗口都会被挡在游戏后面——这不是叠加层坏了,是系统限制。
+        /// 调用方有 200ms 的 UI 轮询,同一个进程的判定结果缓存 1 秒,避免反复查询/枚举窗口。
         /// </summary>
         public static bool IsExclusiveFullscreen(int gamePid)
+        {
+            int now = Environment.TickCount;
+            IntPtr foreground = Native.GetForegroundWindow();
+            FullscreenSample last = exclusiveCache;
+            if (last != null && gamePid == last.Pid && last.Foreground == foreground
+                && unchecked((uint)(now - last.At)) < ExclusiveCacheMs)
+                return last.Exclusive;
+            bool value = QueryExclusiveFullscreen(gamePid);
+            exclusiveCache = new FullscreenSample { Pid = gamePid, Foreground = foreground, Exclusive = value, At = now };
+            return value;
+        }
+
+        private static bool QueryExclusiveFullscreen(int gamePid)
         {
             try
             {
@@ -1192,15 +1240,20 @@ namespace FrameForge.Sys
         };
 
         // 全窗口扫描的结果与时间:前台没变时直接复用,避免每 150ms 扫一遍所有窗口。
-        private static DateTime captureScanTime = DateTime.MinValue;
+        private static int captureScanTime = unchecked(Environment.TickCount - 1000);
+        private static IntPtr captureScanForeground;
         private static bool captureScanHit;
+        // 前台进程名缓存:3 秒失效，窗口或进程切换后立即重读。
+        private static int captureFgPid = -2;
+        private static IntPtr captureNameWindow;
+        private static string captureFgName = "";
+        private static int captureFgAt;
 
         public static bool IsCaptureTool(string name)
         {
-            if (name.Length == 0) return false;
-            string n = name.ToLowerInvariant();
+            if (string.IsNullOrEmpty(name)) return false;
             for (int i = 0; i < CaptureTools.Length; i++)
-                if (CaptureTools[i] == n) return true;
+                if (string.Equals(CaptureTools[i], name, StringComparison.OrdinalIgnoreCase)) return true;
             return false;
         }
 
@@ -1216,13 +1269,31 @@ namespace FrameForge.Sys
                 IntPtr fg = Native.GetForegroundWindow();
                 int fgPid;
                 Native.GetWindowThreadProcessId(fg, out fgPid);
+                int now = Environment.TickCount;
                 // 快路径:Win+Shift+S 一按下,取色层会立刻抢到前台,这一步是毫秒级。
-                if (fgPid > 4 && IsCaptureTool(Native.ProcessName(fgPid))) return true;
+                if (fgPid > 4)
+                {
+                    string fgName;
+                    if (fgPid == captureFgPid && fg == captureNameWindow
+                        && unchecked((uint)(now - captureFgAt)) < 3000U)
+                    {
+                        fgName = captureFgName;
+                    }
+                    else
+                    {
+                        fgName = Native.ProcessName(fgPid);
+                        captureFgPid = fgPid;
+                        captureNameWindow = fg;
+                        captureFgName = fgName;
+                        captureFgAt = now;
+                    }
+                    if (IsCaptureTool(fgName)) return true;
+                }
 
                 // 慢路径(全窗口扫描)限流到每秒一次:前台没变就不用反复扫,
                 // 于是守卫轮询可以提到 150ms,按下热键第一时间就能让开。
-                DateTime now = DateTime.UtcNow;
-                if ((now - captureScanTime).TotalMilliseconds < 1000) return captureScanHit;
+                if (fg == captureScanForeground && unchecked((uint)(now - captureScanTime)) < 1000U) return captureScanHit;
+                captureScanForeground = fg;
                 captureScanTime = now;
                 captureScanHit = ScanFullscreenCapture();
                 return captureScanHit;
@@ -1677,6 +1748,12 @@ namespace FrameForge.Sys
 
         internal static bool SelfTestLifetime(out string detail)
         {
+            detail = "reuse recent game/no-game sample, reject stale or switched foreground across tick rollover";
+            var recent = new SysSample { ForegroundPid = 42, SampledAt = int.MaxValue - 500 };
+            if (!CanReuse(recent, 42, int.MinValue + 499) || CanReuse(recent, 43, int.MinValue)
+                || CanReuse(recent, 42, int.MinValue + 1499) || CanReuse(new SysSample(), -1, 1)) return false;
+            recent.GamePid = 42;
+            if (!CanReuse(recent, 42, int.MinValue) || !IsCaptureTool("SnIpAsTe") || IsCaptureTool(null)) return false;
             using (var entered = new ManualResetEvent(false))
             using (var finish = new ManualResetEvent(false))
             using (var released = new ManualResetEvent(false))

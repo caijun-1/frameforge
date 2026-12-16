@@ -4,6 +4,8 @@ using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Reflection;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -83,25 +85,42 @@ namespace FrameForge.Sys
             t.Start();
         }
 
-        /// <summary>
-        /// 先问 API;API 被墙/解析失败时,改看发布页的 302 跳转推断 tag,
-        /// 再按命名规则拼出资产地址。两条链路互不依赖,避免一条不通就完全不能更新。
-        /// </summary>
+        [DataContract]
+        private sealed class ReleaseInfo
+        {
+            [DataMember(Name = "tag_name")] internal string Tag { get; set; }
+            [DataMember(Name = "assets")] internal ReleaseAsset[] Assets { get; set; }
+
+            internal string Find(string name)
+            {
+                if (Assets != null)
+                    foreach (ReleaseAsset asset in Assets)
+                        if (asset != null && asset.Name == name && TrustedAsset(asset.Url, Tag, name)) return asset.Url;
+                return "";
+            }
+        }
+
+        [DataContract]
+        private sealed class ReleaseAsset
+        {
+            [DataMember(Name = "name")] internal string Name { get; set; }
+            [DataMember(Name = "browser_download_url")] internal string Url { get; set; }
+        }
+
+        private static ReleaseInfo ParseRelease(string json)
+        {
+            using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(json)))
+                return (ReleaseInfo)new DataContractJsonSerializer(typeof(ReleaseInfo)).ReadObject(stream);
+        }
+
         private static bool Resolve()
         {
-            string json = "";
+            ReleaseInfo release = null;
             string apiError = "";
-            for (int i = 0; i < 3 && json.Length == 0; i++)
-            {
-                try { json = Get(Api); }
-                catch (Exception ex)
-                {
-                    apiError = ex.Message;
-                    Thread.Sleep(500 * (i + 1));
-                }
-            }
-
-            string tag = json.Length > 0 ? Fix(Field(json, "tag_name")).Trim() : "";
+            // Use the independent redirect immediately when the API is offline or rate-limited.
+            try { release = ParseRelease(Get(Api)); }
+            catch (Exception ex) { apiError = ex.Message; }
+            string tag = release == null ? "" : (release.Tag ?? "").Trim();
             Version tagVersion;
             if (TryVersion(tag, out tagVersion))
             {
@@ -110,8 +129,8 @@ namespace FrameForge.Sys
                 {
                     latestTag = tag.TrimStart('v', 'V');
                     latestUrl = url.Length > 0 ? url : FallbackUrl;
-                    exeUrl = Asset(json, "FrameForge.exe");
-                    shaUrl = Asset(json, "FrameForge.exe.sha256");
+                    exeUrl = release.Find("FrameForge.exe");
+                    shaUrl = release.Find("FrameForge.exe.sha256");
                 }
                 return Compare(LatestTag, CurrentVersion) > 0;
             }
@@ -245,23 +264,21 @@ namespace FrameForge.Sys
             {
                 try
                 {
-                    using (var wc = new WebClient())
-                    {
-                        wc.Headers.Add("User-Agent", "FrameForge/" + CurrentVersion);
-                        if (progress != null)
-                            wc.DownloadProgressChanged += delegate(object sender, DownloadProgressChangedEventArgs e)
-                            {
-                                try { progress(e.ProgressPercentage); }
-                                catch (Exception) { }
-                            };
-                        wc.DownloadFile(new Uri(url), path);
-                    }
+                    var request = (HttpWebRequest)WebRequest.Create(url);
+                    request.UserAgent = "FrameForge/" + CurrentVersion;
+                    request.Timeout = 12000;
+                    request.ReadWriteTimeout = 20000;
+                    using (var response = (HttpWebResponse)request.GetResponse())
+                    using (Stream input = response.GetResponseStream())
+                    using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        CopyDownload(input, output, response.ContentLength, progress);
                     return;
                 }
                 catch (Exception ex)
                 {
                     last = ex;
                     try { if (File.Exists(path)) File.Delete(path); } catch (Exception) { }
+                    if (ex is InvalidDataException || ex is UnauthorizedAccessException) throw;
                     if (attempt < 2) Thread.Sleep(700 * (attempt + 1));
                 }
             }
@@ -353,13 +370,31 @@ namespace FrameForge.Sys
             }
         }
 
-        /// <summary>在 releases JSON 里找某个资产名的下载地址。</summary>
-        private static string Asset(string json, string name)
+        // Synchronous WebClient.DownloadFile does not raise DownloadProgressChanged.
+        // Count actual bytes and notify the UI only when the percentage changes.
+        private static void CopyDownload(Stream input, Stream output, long total, Action<int> progress)
         {
-            Match m = Regex.Match(json,
-                "\"name\"\\s*:\\s*\"" + Regex.Escape(name) +
-                "\"[\\s\\S]{0,2000}?\"browser_download_url\"\\s*:\\s*\"([^\"]+)\"");
-            return m.Success ? Fix(m.Groups[1].Value) : "";
+            const long maxSize = 128L * 1024 * 1024;
+            if (total > maxSize || total == 0) throw new InvalidDataException(I18n.T("upd.err.asset"));
+            byte[] buffer = new byte[65536];
+            int n, sent = 0;
+            long bytes = 0;
+            var clock = Stopwatch.StartNew();
+            while ((n = input.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                if (clock.ElapsedMilliseconds > 120000) throw new TimeoutException();
+                bytes += n;
+                if (bytes > maxSize || (total > 0 && bytes > total)) throw new InvalidDataException(I18n.T("upd.err.asset"));
+                output.Write(buffer, 0, n);
+                int percent = total > 0 ? (int)(bytes * 100 / total) : 0;
+                if (progress != null && percent > sent)
+                {
+                    sent = percent;
+                    try { progress(percent); } catch (Exception) { }
+                }
+            }
+            if (bytes == 0 || (total > 0 && bytes != total)) throw new EndOfStreamException();
+            if (progress != null && sent < 100) try { progress(100); } catch (Exception) { }
         }
 
         /// <summary>比较完整的数字版本；三段按末位 .0 标准化。</summary>
@@ -380,7 +415,18 @@ namespace FrameForge.Sys
             req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
             using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
             using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                return sr.ReadToEnd();
+            {
+                int limit = url == Api ? 2 * 1024 * 1024 : 4096;
+                var text = new StringBuilder();
+                var part = new char[4096];
+                int n;
+                while ((n = sr.Read(part, 0, part.Length)) > 0)
+                {
+                    if (text.Length + n > limit) throw new InvalidDataException(I18n.T("upd.err.asset"));
+                    text.Append(part, 0, n);
+                }
+                return text.ToString();
+            }
         }
 
         private static void TryEnableTls12()
@@ -392,16 +438,37 @@ namespace FrameForge.Sys
             catch (Exception) { }
         }
 
-        private static string Field(string json, string key)
+        internal static bool SelfTestDownload(out string note)
         {
-            Match m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*\"([^\"]*)\"");
-            return m.Success ? m.Groups[1].Value : "";
-        }
-
-        /// <summary>还原 JSON 里最常见的转义。</summary>
-        private static string Fix(string s)
-        {
-            return s.Replace("\\/", "/").Replace("\\\"", "\"").Replace("\\n", " ");
+            note = "release assets by name/version, independent of order and metadata size";
+            const string url = "https://github.com/" + Repo + "/releases/download/v1.7.5/FrameForge.exe";
+            string json = "{\"tag_name\":\"v1.7.5\",\"assets\":[" +
+                "{\"name\":\"FrameForge.exe\",\"browser_download_url\":\"" + url.Replace("1.7.5", "1.7.4") + "\"}," +
+                "{\"name\":\"FrameForge.exe.sha256\",\"label\":\"" + new string('x', 2200) +
+                "\",\"browser_download_url\":\"" + url + ".sha256\"}," +
+                "{\"browser_download_url\":\"" + url + "\",\"name\":\"FrameForge.exe\"}]}";
+            ReleaseInfo info = ParseRelease(json);
+            if (info.Find("FrameForge.exe") != url || info.Find("FrameForge.exe.sha256") != url + ".sha256"
+                || info.Find("missing") != "" || Compare(info.Tag, "1.7.4") <= 0) return false;
+            note = "download progress, unknown size, truncation and oversized response";
+            var data = new byte[180000];
+            int last = 0, events = 0;
+            bool increasing = true;
+            using (var output = new MemoryStream())
+            {
+                CopyDownload(new MemoryStream(data), output, data.Length, delegate(int pct)
+                { increasing &= pct > last && pct <= 100; last = pct; events++; });
+                if (!increasing || events < 2 || events > 100 || last != 100 || output.Length != data.Length) return false;
+            }
+            last = 0;
+            CopyDownload(new MemoryStream(data), Stream.Null, -1, delegate(int pct) { last = pct; });
+            if (last != 100) return false;
+            try { CopyDownload(new MemoryStream(data), Stream.Null, data.Length + 1, null); return false; }
+            catch (EndOfStreamException) { }
+            try { CopyDownload(new MemoryStream(data), Stream.Null, int.MaxValue, null); return false; }
+            catch (InvalidDataException) { }
+            note = "release asset lookup, progress, unknown size, truncated and oversized download";
+            return true;
         }
     }
 }

@@ -30,3 +30,26 @@ promo/
 # 运行期数据（不应提交）
 settings.ini
 log.txt
+
+# 根目录旧版宣传视频（docs/assets/video 下的演示视频仍会提交）
+/*.mp4
+
+# 根目录旧版截图与界面调试图（正式截图在 docs/screenshots/）
+/ui-*.png
+/screenshot*.png
+/.screenshots/
+/.tmp/
+
+# 本地宣传视频工程目录
+/promo-v170-ink/
+/promo-v170-motion/
+/video-to-ansi-promo/
+
+# 本地 GitHub 发布/令牌笔记（可能含敏感信息，绝不提交）
+/GitHub*.md
+
+# 内部设计草稿与评审记录（公开 README / 站点未引用）
+/docs/system_design*.md
+/docs/*.mermaid
+/docs/FEATURE_ROADMAP.md
+/docs/FrameForge_*.md

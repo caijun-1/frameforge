@@ -855,7 +855,8 @@ namespace FrameForge.UI
             if (autostart.LatestChange)
             {
                 // Keep the old ini key for older builds; this build always shows the live result.
-                if (result.State == AutostartState.On || result.State == AutostartState.Off)
+                if (!result.Failed && (result.State == AutostartState.On || result.State == AutostartState.Off)
+                    && St.Autostart != (result.State == AutostartState.On))
                 {
                     St.Autostart = result.State == AutostartState.On;
                     St.Save();
@@ -863,7 +864,7 @@ namespace FrameForge.UI
                 if (result.Failed)
                 {
                     Log.Warn("autostart: " + result.Detail);
-                    Toast(I18n.T("set.autostart.verify"));
+                    Toast(result.Detail.Length > 0 ? result.Detail : I18n.T("set.autostart.verify"));
                 }
             }
             if (setPage != null) setPage.UpdateAutostart();
@@ -873,6 +874,22 @@ namespace FrameForge.UI
         {
             AutoStartup.Enqueue(on);
             if (setPage != null) setPage.UpdateAutostart();
+        }
+
+        internal void CopyDiagnostics()
+        {
+            try
+            {
+                string text = SupportSummary.Build(AutoStartup.Latest, MemEngine.IsAdmin, !string.IsNullOrEmpty(St.PersistenceError),
+                    Mon.Current, FpsEngine.InstalledForUi, Fps.Status, Fps.EtwLoss, EffectiveOverlayOn, captureGuard);
+                Clipboard.SetText(text);
+                Toast(I18n.T("set.diag.copied"));
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("diagnostics clipboard: " + ex.HResult.ToString("X8"));
+                Toast(I18n.T("set.diag.failed"));
+            }
         }
 
         public void OpenLogFolder()

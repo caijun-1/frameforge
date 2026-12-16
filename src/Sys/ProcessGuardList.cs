@@ -117,6 +117,18 @@ namespace FrameForge.Sys
             "neac"
         };
 
+        // 预计算路径特征，避免每次调用拼接字符串；比较统一使用 OrdinalIgnoreCase。
+        private static readonly string[] AntiCheatPathNeedles = BuildPathNeedles(true);
+        private static readonly string[] AntiCheatPathSuffixes = BuildPathNeedles(false);
+
+        private static string[] BuildPathNeedles(bool wrapped)
+        {
+            string[] result = new string[AntiCheatPathSegments.Length];
+            for (int i = 0; i < result.Length; i++)
+                result[i] = wrapped ? "\\" + AntiCheatPathSegments[i] + "\\" : "\\" + AntiCheatPathSegments[i];
+            return result;
+        }
+
         private static readonly HashSet<string> ProtectedBackgroundProcs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             // Audio / Voice / Recording
@@ -206,10 +218,9 @@ namespace FrameForge.Sys
             if (n.Length == 0) return false;
             if (AntiCheatProcs.Contains(n)) return true;
 
-            string low = n.ToLowerInvariant();
             for (int i = 0; i < AntiCheatKeywords.Length; i++)
             {
-                if (low.IndexOf(AntiCheatKeywords[i], StringComparison.Ordinal) >= 0)
+                if (n.IndexOf(AntiCheatKeywords[i], StringComparison.OrdinalIgnoreCase) >= 0)
                     return true;
             }
             return false;
@@ -219,13 +230,12 @@ namespace FrameForge.Sys
         public static bool IsAntiCheatPath(string path)
         {
             if (string.IsNullOrEmpty(path)) return false;
-            string p = path.Replace('/', '\\').ToLowerInvariant();
-            for (int i = 0; i < AntiCheatPathSegments.Length; i++)
+            string p = path.IndexOf('/') >= 0 ? path.Replace('/', '\\') : path;
+            for (int i = 0; i < AntiCheatPathNeedles.Length; i++)
             {
-                string seg = AntiCheatPathSegments[i];
-                if (p.IndexOf("\\" + seg + "\\", StringComparison.Ordinal) >= 0) return true;
-                if (p.EndsWith("\\" + seg, StringComparison.Ordinal)) return true;
-                if (seg == "easyanticheat" && p.IndexOf("\\easyanticheat", StringComparison.Ordinal) >= 0)
+                if (p.IndexOf(AntiCheatPathNeedles[i], StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                if (p.EndsWith(AntiCheatPathSuffixes[i], StringComparison.OrdinalIgnoreCase)) return true;
+                if (i == 0 && p.IndexOf("\\easyanticheat", StringComparison.OrdinalIgnoreCase) >= 0)
                     return true;
             }
             return false;
@@ -244,11 +254,13 @@ namespace FrameForge.Sys
             if (procName == null) return "";
             string s = procName.Trim();
             if (s.Length == 0) return "";
-            int slash = s.LastIndexOfAny(new char[] { '\\', '/' });
+            int slash = s.LastIndexOf('\\');
+            int fwd = s.LastIndexOf('/');
+            if (fwd > slash) slash = fwd;
             if (slash >= 0) s = s.Substring(slash + 1);
             if (s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                 s = s.Substring(0, s.Length - 4);
-            return s.Trim();
+            return s;
         }
     }
 }

@@ -1,12 +1,12 @@
 {
-    "version": "1.7.4",
+    "version": "1.7.5",
     "description": "Lightweight 7 MB portable Windows FPS booster, PresentMon/RTSS modern HUD overlay & non-invasive screen filter (100% reversible, zero DLL injection).",
     "homepage": "https://caijun-1.github.io/frameforge/",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/caijun-1/frameforge/releases/download/v1.7.4/FrameForge.exe",
-            "hash": "7f8930dfeacf261d24324d2235d710d5a20c0c4dbc752e04a4c9a5b39451ca3a"
+            "url": "https://github.com/caijun-1/frameforge/releases/download/v1.7.5/FrameForge.exe",
+            "hash": "3139e21e5d4cf563ab546549e5d9a577879b9bef90ee7c218983f17b656f099e"
         }
     },
     "bin": "FrameForge.exe",

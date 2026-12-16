@@ -37,6 +37,12 @@ $sidecar = Get-Content -LiteralPath $assetFiles['FrameForge.exe.sha256'].FullNam
 if ($digests['FrameForge.exe'] -ne $wanted -or $sidecar -notmatch ('\A\s*' + $wanted + '(?:[ \t]+\*?FrameForge\.exe)?\s*\z')) {
     throw 'Local files no longer match the tested release SHA-256.'
 }
+# Fail fast: the tag must name the version embedded in the frozen executable.
+# ProductVersion is AssemblyInformationalVersion, which may be 3 or 4 parts.
+$productVersion = ([string]$assetFiles['FrameForge.exe'].VersionInfo.ProductVersion).Trim()
+if ($productVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?$' -or $Tag.Substring(1) -cne $productVersion) {
+    throw "Tag $Tag does not match FrameForge.exe ProductVersion '$productVersion'."
+}
 . (Join-Path $PSScriptRoot 'github-auth.ps1')
 $H = Get-FrameForgeGitHubHeaders $Repo
 $api = "https://api.github.com/repos/$Repo"

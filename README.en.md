@@ -13,17 +13,17 @@ One-Click Reversible Boost · PresentMon / RTSS Modern HUD · Hardware Screen Fi
   <img src="https://img.shields.io/badge/.NET%20Framework-4.8-512BD4" alt=".NET Framework 4.8">
   <img src="https://img.shields.io/badge/size-7%20MB-brightgreen" alt="size 7 MB">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
-  <img src="https://img.shields.io/badge/source-1.7.4-orange" alt="Source v1.7.4">
+  <img src="https://img.shields.io/badge/source-1.7.5-orange" alt="Source v1.7.5">
 </p>
 
 <p align="center">
-  <a href="https://github.com/caijun-1/frameforge/releases/latest">Download latest (v1.7.4)</a> ·
+  <a href="https://github.com/caijun-1/frameforge/releases/latest">Download latest (v1.7.5)</a> ·
   <a href="https://caijun-1.github.io/frameforge/">Website</a> ·
   <a href="#why-frameforge">Why FrameForge</a> ·
   <a href="README.md">简体中文</a>
 </p>
 
-<p align="center"><img src="docs/social-preview.png" width="840" alt="FrameForge v1.7.4"></p>
+<p align="center"><img src="docs/social-preview.png" width="840" alt="FrameForge v1.7.5"></p>
 
 ---
 
@@ -109,11 +109,22 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ## Data & Privacy
 
 - All settings, per-game profiles, session records and logs stay locally in `%LOCALAPPDATA%\FrameForge\`.
-- Zero telemetry, zero analytics, zero ads. The only network requests are explicitly user-triggered: downloading Intel PresentMon, and a read-only GitHub release check when **Check for updates** is enabled.
+- Startup update checks are off by default. Manual and enabled startup checks contact GitHub. Installing an update, downloading PresentMon and installing optional RTSS require network access. FrameForge does not upload your settings, session records or logs.
+- **Settings → About → Copy diagnostics** writes a three-line status report to the clipboard. It excludes user names, paths, game names, process IDs and raw logs. You decide whether to share it.
 
 ---
 
 ## Recent Changelog
+
+### v1.7.5
+
+> [Full notes](docs/release-notes/v1.7.5.en.md) · Enable startup directly on fresh Windows installations and repair moved executables from Settings.
+
+- Fixed the first-run `0x80070002` startup error. Migration verifies the new task before removing legacy entries and leaves conflicts untouched.
+- Settings shows startup status and error codes. Copy a three-line diagnostic report for support.
+- Shared counter warm-up and window scans reduce duplicate work. PresentMon limits retries when frames are unavailable and leaves Windows diagnostic sessions running.
+- Both ink backgrounds are preserved. Cards now refresh correctly after resizing, and in-game HUD and RTSS readings are larger.
+- Updates match assets by name and version, show byte-based progress and fall back to the release page sooner.
 
 ### v1.7.4
 
@@ -227,5 +238,5 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 - License: [MIT](LICENSE)
 - Third-party notices: [NOTICE](NOTICE)
-- Build signing & verification: [SIGNING.md](SIGNING.md)
+- Release verification (current binaries are unsigned): [SIGNING.md](SIGNING.md)
 - Vulnerability reporting: [SECURITY.md](SECURITY.md)

@@ -12,7 +12,7 @@ body:
     id: version
     attributes:
       label: FrameForge 版本 / Version
-      placeholder: "v1.7.4"
+      placeholder: "v1.7.5"
     validations:
       required: true
   - type: input
@@ -36,6 +36,8 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: 日志或截图 / Logs or Screenshots (Optional)
-      description: 可粘贴 `%LOCALAPPDATA%\FrameForge\log.txt` 相关片段，或直接拖入截图（日志已自动脱敏用户名）。
+      label: 诊断摘要或截图 / Diagnostics or screenshots (Optional)
+      description: |
+        在「设置 → 关于」点「复制诊断」，粘贴三行摘要即可。分享日志或截图前请先检查个人信息。
+        Use Settings → About → Copy diagnostics. Review any logs or screenshots for personal information before posting.
       render: text

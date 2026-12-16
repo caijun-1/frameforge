@@ -13,6 +13,10 @@ namespace FrameForge.Sys
     /// </summary>
     public sealed class GlobalBoost : IDisposable, ISystemResourceOwner
     {
+        private readonly Monitor monitor;
+        public GlobalBoost() { }
+        internal GlobalBoost(Monitor monitor) { this.monitor = monitor; }
+
         private const int TickMs = 1000;
         /// <summary>进程枚举(常用程序、同名进程计数)的重活间隔,单位秒;每秒全表枚举太浪费。</summary>
         private const int SlowEverySeconds = 5;
@@ -577,8 +581,11 @@ namespace FrameForge.Sys
             int pid = 0;
             if (fg != IntPtr.Zero) Native.GetWindowThreadProcessId(fg, out pid);
 
-            int activeGamePid = 0;
-            bool gameActive = Monitor.FindFullscreenWindow(out activeGamePid) && activeGamePid > 0;
+            // 复用 Monitor 最近一次采样识别到的游戏:每 1 秒再全量枚举一遍顶层窗口纯属重复开销。
+            int activeGamePid;
+            if (monitor == null || !monitor.TryRecentGame(pid, out activeGamePid))
+                Monitor.FindFullscreenWindow(out activeGamePid);
+            bool gameActive = activeGamePid > 0;
 
             // 前台窗口每秒看一次就够;真正重的进程枚举(后台 EcoQoS 降噪)每 5 秒一次。
             bool slow = false;

@@ -41,8 +41,11 @@ Out of scope:
 
 ## Design notes relevant to security
 
-- no telemetry, no analytics, no network calls other than the PresentMon download
-  the user starts explicitly;
+- no telemetry and no analytics. Network access is limited to the PresentMon
+  download, GitHub release checks and update downloads you trigger (or enable at
+  startup), and the optional RTSS download;
 - no injection into other processes, no game memory access, no driver;
 - every system change made by the boost feature is reversible from the UI;
-- release binaries are built by CI from tagged source — see [SIGNING.md](SIGNING.md).
+- release binaries are built locally from tagged source with `build.ps1`,
+  self-tested, and published through the verified REST flow; they are not
+  Authenticode-signed at this time — see [SIGNING.md](SIGNING.md).

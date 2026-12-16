@@ -1064,6 +1064,12 @@ namespace FrameForge
             return buf;
         }
 
+        // 游戏内 HUD / RTSS OSD 的字号在用户缩放设置之上统一放大约 10%，
+        // 让默认或已保存配置的读数更清晰；窗口 HUD 的测量与绘制共用同一比例，
+        // RTSS 实际推送与设置页预览也使用同一比例，避免预览与实机不一致。
+        private const float HudScaleBoost = 1.10f;
+        private const float RtssScaleBoost = 1.10f;
+
         private static void PaintRtssPreview(Graphics g, Settings st, List<Row> rows, OverlaySkin skin, Rectangle area, float dpiScale)
         {
             if (rows.Count == 0)
@@ -1077,8 +1083,9 @@ namespace FrameForge
             int scale = st.RtssScale;
             if (scale < 50) scale = 50;
             if (scale > 200) scale = 200;
+            scale = ClampRtssScale((int)Math.Round(scale * RtssScaleBoost));
             float basePx = Math.Max(9f, 13.5f * scale / 100f) * dpiScale;
-            if (basePx > 20f * dpiScale) basePx = 20f * dpiScale;
+            if (basePx > 20f * RtssScaleBoost * dpiScale) basePx = 20f * RtssScaleBoost * dpiScale;
 
             Font fHero = GetNumericFont(basePx * 1.2f, FontStyle.Bold);
             Font fUnit = GetNumericFont(basePx * 0.82f, FontStyle.Bold);
@@ -1174,6 +1181,7 @@ namespace FrameForge
             OverlaySkin skin, float k, double fpsVal, double lowVal, double gpuTemp, int graphCount)
         {
             var m = new HudLayout();
+            k *= HudScaleBoost;
             string bd = st.OverlayBackdrop ?? "hud";
             m.IsHud = string.Equals(bd, "hud", StringComparison.OrdinalIgnoreCase);
             m.HasBackdrop = m.IsHud || string.Equals(bd, "subtle", StringComparison.OrdinalIgnoreCase);
@@ -1398,6 +1406,7 @@ namespace FrameForge
             HudLayout m, float ox, float oy, float k, double fpsVal, double lowVal, double gpuTemp, bool unlockedHint,
             float[] graphBuf, int graphCount, float graphAvgMs)
         {
+            k *= HudScaleBoost;
             DrawBackdrop(g, ox, oy, m.W, m.H, k, st.OverlayBackdrop ?? "hud", skin, unlockedHint);
 
             string style = st.OverlayStyle;
@@ -1851,7 +1860,7 @@ namespace FrameForge
         private static string RtssText(Settings st, List<Row> rows, OverlaySkin skin)
         {
             const string ResetC = "<C>";
-            int baseS = ClampRtssScale(st.RtssScale);
+            int baseS = ClampRtssScale((int)Math.Round(st.RtssScale * RtssScaleBoost));
             int heroS = ClampRtssScale((int)Math.Round(baseS * 1.18));
             int unitS = ClampRtssScale((int)Math.Round(baseS * 0.82));
             int lblS = ClampRtssScale((int)Math.Round(baseS * 0.90));
